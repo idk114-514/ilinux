@@ -293,6 +293,8 @@ void ilx_rt_dec(long v)
 #define LX_syncfs      306
 #define LX_process_vm_readv  310
 #define LX_process_vm_writev 311
+#define LX_sched_setattr 314
+#define LX_sched_getattr 315
 #define LX_seccomp     317
 #define LX_bpf         321
 #define LX_execveat    322
@@ -303,15 +305,24 @@ void ilx_rt_dec(long v)
 #define LX_pkey_mprotect 329
 #define LX_pkey_alloc  330
 #define LX_pkey_free   331
+#define LX_pidfd_send_signal 424
 #define LX_io_uring_setup    425
 #define LX_io_uring_enter    426
 #define LX_io_uring_register 427
+#define LX_open_tree   428
+#define LX_move_mount  429
+#define LX_fsopen      430
+#define LX_fsconfig    431
+#define LX_fsmount     432
+#define LX_fspick      433
 #define LX_pidfd_open  434
 #define LX_close_range 436
 #define LX_openat2     437
 #define LX_epoll_pwait2 441
 #define LX_landlock_create_ruleset 444
 #define LX_futex_waitv 449
+#define LX_cachestat   451
+#define LX_fchmodat2   452
 
 #define LX_RLIMIT_CPU     0
 #define LX_RLIMIT_FSIZE   1
@@ -361,6 +372,37 @@ static void memfd_seal_closed(int fd)
 {
     for (int i = 0; i < ILX_MAX_MEMFD_SEALS; i++)
         if (g_memfd_seals[i].fd == fd) { g_memfd_seals[i].fd = 0; g_memfd_seals[i].seals = 0; }
+}
+
+/* Lightweight pidfd table (pidfd_open / pidfd_send_signal). */
+#define ILX_MAX_PIDFDS 64
+static struct { int fd; pid_t pid; } g_pidfds[ILX_MAX_PIDFDS];
+
+static int pidfd_register(int fd, pid_t pid)
+{
+    for (int i = 0; i < ILX_MAX_PIDFDS; i++) {
+        if (g_pidfds[i].fd == 0 || g_pidfds[i].fd == fd) {
+            g_pidfds[i].fd = fd;
+            g_pidfds[i].pid = pid;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static pid_t pidfd_lookup(int fd)
+{
+    if (fd <= 0) return -1;
+    for (int i = 0; i < ILX_MAX_PIDFDS; i++)
+        if (g_pidfds[i].fd == fd) return g_pidfds[i].pid;
+    return -1;
+}
+
+static void pidfd_closed(int fd)
+{
+    if (fd <= 0) return;
+    for (int i = 0; i < ILX_MAX_PIDFDS; i++)
+        if (g_pidfds[i].fd == fd) { g_pidfds[i].fd = 0; g_pidfds[i].pid = 0; }
 }
 
 /*
@@ -1335,6 +1377,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
                 ilx_signalfd_closed((int)fd);
                 ilx_inotify_closed((int)fd);
                 memfd_seal_closed((int)fd);
+                pidfd_closed((int)fd);
                 ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, (long)fd);
             }
         }
@@ -1352,6 +1395,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
         ilx_signalfd_closed((int)a[0]);      /* free a signalfd */
         ilx_inotify_closed((int)a[0]);       /* free an inotify instance */
         memfd_seal_closed((int)a[0]);
+        pidfd_closed((int)a[0]);
         return ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, (long)a[0]);
 
     case LX_mmap:
@@ -1382,6 +1426,20 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
                 ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_munmap,
                          (long)(old_addr + new_pages), (long)(old_pages - new_pages), 0);
             return (long)old_addr;
+        }
+        /* musl's pthread_getattr_np() probes the stack bottom by stepping down
+           with mremap(p, PAGE, 2*PAGE, 0) until it sees EFAULT on an unmapped
+           page.  Verify old_addr is mapped before returning ENOMEM. */
+        {
+            mach_vm_address_t ma = old_addr;
+            mach_vm_size_t msz = 0;
+            vm_region_basic_info_data_64_t minfo;
+            mach_msg_type_number_t mcnt = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t mobj = MACH_PORT_NULL;
+            if (mach_vm_region(mach_task_self(), &ma, &msz, VM_REGION_BASIC_INFO_64,
+                               (vm_region_info_t)&minfo, &mcnt, &mobj) != KERN_SUCCESS ||
+                ma > old_addr)
+                return -ILX_EFAULT;
         }
         /* MREMAP_MAYMOVE is 1 and MREMAP_FIXED is 2 (this test used to be 0x2
            -- the FIXED bit -- so every MREMAP_MAYMOVE grow answered ENOMEM,
@@ -2311,6 +2369,18 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
     case LX_chmod:     { char h[2048]; if (ilx_fs_path(SP(0), h, sizeof h)) return -ILX_ENOENT; return chmod(h, (mode_t)a[1]) ? -(long)errno : 0; }
     case LX_fchmod:    return fchmod((int)a[0], (mode_t)a[1]) ? -(long)errno : 0;
     case LX_fchmodat:  { char h[2048]; if (ilx_fs_path_at((int)a[0], SP(1), h, sizeof h)) return -ILX_ENOENT; return chmod(h, (mode_t)a[2]) ? -(long)errno : 0; }
+    case LX_fchmodat2: {
+        int fl = (int)a[3];
+        if (fl & ~0x1100) return -ILX_EINVAL;
+        if ((fl & 0x1000 /* AT_EMPTY_PATH */) && (!SP(1) || !SP(1)[0]))
+            return fchmod((int)a[0], (mode_t)a[2]) ? -(long)errno : 0;
+        char h[2048];
+        int e = ilx_fs_path_at_ex((int)a[0], SP(1), h, sizeof h, (fl & 0x100) ? 0 : 1);
+        if (e) return e;
+        if (fl & 0x100 /* AT_SYMLINK_NOFOLLOW */)
+            return lchmod(h, (mode_t)a[2]) ? -(long)errno : 0;
+        return chmod(h, (mode_t)a[2]) ? -(long)errno : 0;
+    }
     /*
      * chown() succeeds and does nothing.
      *
@@ -3518,6 +3588,48 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
         return ilx_sig_kill(ka, 1);
     }
 
+    case LX_pidfd_open: {
+        pid_t pid = (pid_t)a[0];
+        unsigned int fl = (unsigned int)a[1];
+        if (pid <= 0 || (fl & ~0x800U /* PIDFD_NONBLOCK */)) return -ILX_EINVAL;
+        if (kill(pid, 0) != 0 && errno == ESRCH) return -3 /* ESRCH */;
+        int ofl = O_RDONLY | O_CLOEXEC | ((fl & 0x800U) ? O_NONBLOCK : 0);
+        int fd = open("/dev/null", ofl);
+        if (fd < 0) return -(long)errno;
+        if (pidfd_register(fd, pid) != 0) { close(fd); return -24 /* EMFILE */; }
+        return fd;
+    }
+
+    case LX_pidfd_send_signal: {
+        if (a[3] != 0) return -ILX_EINVAL;
+        pid_t pid = pidfd_lookup((int)a[0]);
+        if (pid <= 0) return -ILX_EBADF;
+        uint64_t ka[3] = { (uint64_t)pid, a[1], 0 };
+        return ilx_sig_kill(ka, 0);
+    }
+
+    case LX_sched_setattr:
+        if (!a[1] || a[2] != 0) return -ILX_EINVAL;
+        return 0;
+
+    case LX_sched_getattr: {
+        if (!a[1] || a[2] < 48 || a[3] != 0) return -ILX_EINVAL;
+        size_t sz = (size_t)a[2];
+        if (sz > 128) sz = 128;
+        memset((void *)(uintptr_t)a[1], 0, sz);
+        *(uint32_t *)(uintptr_t)a[1] = (uint32_t)(sz < 56 ? sz : 56);
+        return 0;
+    }
+
+    case LX_cachestat: {
+        if (a[3] != 0) return -ILX_EINVAL;
+        if (!a[1] || !a[2]) return -ILX_EFAULT;
+        struct stat st;
+        if (fstat((int)a[0], &st) != 0) return -(long)errno;
+        memset((void *)(uintptr_t)a[2], 0, 40);
+        return 0;
+    }
+
     /* Optional Linux-only kernel feature probes: return ENOSYS cleanly
        without polluting stderr (Node.js/libuv, strace, glibc, Rust, Go all
        probe these and have standard fallbacks). */
@@ -3531,7 +3643,12 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
     case LX_io_uring_setup:
     case LX_io_uring_enter:
     case LX_io_uring_register:
-    case LX_pidfd_open:
+    case LX_open_tree:
+    case LX_move_mount:
+    case LX_fsopen:
+    case LX_fsconfig:
+    case LX_fsmount:
+    case LX_fspick:
     case LX_landlock_create_ruleset:
     case LX_futex_waitv:
         return -ILX_ENOSYS;

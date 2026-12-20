@@ -467,6 +467,12 @@ long ilx_shmctl(int shmid, int cmd, void *buf);
 uint64_t ilx_vdso_init(void);
 uint64_t ilx_vdso_addr(void);
 
+#ifdef ILX_MOD_USB
+/* mod_usb.c -- toggleable USB-Serial (/dev/ttyUSB*, DTR/RTS, IOSSIOSPEED) */
+int  ilx_usb_resolve_dev(const char *guest, char *out, size_t outsz);
+long ilx_usb_tty_ioctl(int fd, uint64_t req, uint64_t arg);
+#endif
+
 /* gs.c -- %gs (Linux TLS) handling */
 uint64_t ilx_gs_base_get(void);             /* read this thread's gs base      */
 void     ilx_gs_base_set(uint64_t base);    /* point gs somewhere else         */

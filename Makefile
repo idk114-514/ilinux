@@ -28,10 +28,17 @@ LDFLAGS := $(LD_CLASSIC) $(LD_NO_FIXUP) -Wl,-no_pie -Wl,-image_base,0x10000 -Wl,
 # HDE64 (a small BSD-licensed decoder, src/hde/) replaced capstone: the runtime
 # rewrites every library as it is mapped, so the decoder has to be inside the
 # loader image, and capstone's 6 MB moved dyld into the guest's address space.
+ILX_MOD_USB ?= 1
+MOD_SRC :=
+ifeq ($(ILX_MOD_USB),1)
+CFLAGS  += -DILX_MOD_USB=1
+MOD_SRC += src/mod_usb.c
+endif
+
 SRC    := src/main.c src/loader.c src/trap.c src/gs.c src/fs.c src/sig.c src/tty.c \
           src/event.c src/net.c src/proc.c src/thread.c src/epoll.c src/dis.c \
           src/inotify.c src/timerfd.c src/signalfd.c src/posixtimer.c src/ptrace.c \
-          src/shm.c src/vdso.c src/hde/hde64.c src/raw.S
+          src/shm.c src/vdso.c $(MOD_SRC) src/hde/hde64.c src/raw.S
 HDR    := src/ilx.h
 
 all: build/ilinux

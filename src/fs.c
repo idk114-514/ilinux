@@ -23,6 +23,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <mach-o/dyld.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -491,6 +492,7 @@ static int resolve_under_root(char *path, size_t cap, int follow, int depth)
                 strncmp(next_rem, "/dev/tty", 8) == 0 ||
                 strncmp(next_rem, "/dev/shm", 8) == 0 ||
                 strncmp(next_rem, "/host/", 6) == 0 || strcmp(next_rem, "/host") == 0 ||
+                strncmp(next_rem, "/ilx/lib/", 9) == 0 || strcmp(next_rem, "/ilx/lib") == 0 ||
                 strncmp(next_rem, "/tmp/.X11-unix", 14) == 0 ||
                 strncmp(next_rem, "/tmp/.virgl_test", 16) == 0 ||
                 under_shared(next_rem)) {
@@ -530,6 +532,12 @@ static int fs_path_depth(const char *guest, char *out, size_t outsz, int follow,
         strcpy(out, name);
         return 0;
     }
+#ifdef ILX_MOD_USB
+    if (strncmp(guest, "/dev/ttyUSB", 11) == 0 || strncmp(guest, "/dev/ttyACM", 11) == 0) {
+        if (ilx_usb_resolve_dev(guest, out, outsz) == 0) return 0;
+        return -ILX_ENOENT;
+    }
+#endif
     if (strncmp(guest, "/dev/tty", 8) == 0) {      /* darwin's own pty names */
         if (strlen(guest) + 1 > outsz) return -36;
         strcpy(out, guest);
@@ -569,6 +577,39 @@ static int fs_path_depth(const char *guest, char *out, size_t outsz, int follow,
         const char *h = guest[5] ? guest + 5 : "/";
         if (strlen(h) + 1 > outsz) return -36;
         strcpy(out, h);
+        return 0;
+    }
+    if (strncmp(guest, "/ilx/lib/", 9) == 0 || strcmp(guest, "/ilx/lib") == 0) {
+        static char g_libs_dir[2048];
+        if (!g_libs_dir[0]) {
+            const char *env = getenv("ILX_LIBS");
+            if (env && env[0]) {
+                snprintf(g_libs_dir, sizeof g_libs_dir, "%s", env);
+            } else {
+                char exe[2048], rp[2048];
+                uint32_t esz = sizeof exe;
+                if (_NSGetExecutablePath(exe, &esz) == 0) {
+                    const char *p = realpath(exe, rp) ? rp : exe;
+                    char dir[2048];
+                    snprintf(dir, sizeof dir, "%s", p);
+                    char *sl = strrchr(dir, '/');
+                    if (sl) *sl = 0;
+                    char cand[2048];
+                    struct stat st;
+                    snprintf(cand, sizeof cand, "%s/guest-libs", dir);
+                    if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+                        snprintf(g_libs_dir, sizeof g_libs_dir, "%s", cand);
+                    } else {
+                        snprintf(cand, sizeof cand, "%s/../guest-libs", dir);
+                        if (realpath(cand, rp)) snprintf(g_libs_dir, sizeof g_libs_dir, "%s", rp);
+                        else snprintf(g_libs_dir, sizeof g_libs_dir, "%s", cand);
+                    }
+                }
+            }
+        }
+        if (!g_libs_dir[0]) return -ILX_ENOENT;
+        const char *rest = guest[8] ? guest + 8 : "";
+        if (snprintf(out, outsz, "%s%s", g_libs_dir, rest) >= (int)outsz) return -36;
         return 0;
     }
     /*

@@ -434,7 +434,6 @@ static void remember_rewritten(const char *path)
  * before it was needed.  libcapstone is not linked at all now; the list is
  * streamed anyway.)
  */
-static char g_patched_path[2048];
 
 static int patched_list_path(char *out, size_t n)
 {
