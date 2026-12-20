@@ -918,7 +918,7 @@ long ilx_patch_mapped(int fd, uint64_t file_off, uint64_t vaddr, uint64_t len, i
     for (int i = 0; i < eh.e_phnum; i++) {
         Elf64_Phdr *p = &ph[i];
         if (p->p_type != PT_LOAD || !(p->p_flags & PF_X) || !p->p_filesz) continue;
-        if (p->p_filesz > (32u << 20)) continue;          /* not something we patch */
+        if (p->p_filesz > (512u << 20)) continue;         /* sanity cap */
         uint64_t lo = p->p_offset > file_off ? p->p_offset : file_off;
         uint64_t hi = p->p_offset + p->p_filesz < file_off + len
                     ? p->p_offset + p->p_filesz : file_off + len;
