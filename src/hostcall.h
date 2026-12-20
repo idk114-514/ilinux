@@ -96,9 +96,13 @@ typedef struct {
     int32_t     _pad;
 } ilx_cblas_sgemv_args;
 
-/* GPU / Metal module ops */
-#define ILX_HC_GPU_INFO       0   /* a0 = ilx_gpu_info * */
-#define ILX_HC_GPU_COMPUTE    1   /* a0 = ilx_gpu_compute_req * */
+/* GPU / Metal + Vulkan ICD module ops */
+#define ILX_HC_GPU_INFO         0 /* a0 = ilx_gpu_info * */
+#define ILX_HC_GPU_COMPUTE      1 /* a0 = ilx_gpu_compute_req * */
+#define ILX_HC_GPU_VK_NEGOTIATE 2 /* a0 = uint32_t *pSupportedVersion */
+#define ILX_HC_GPU_VK_GIPA      3 /* a0 = VkInstance, a1 = const char *name -> wrapped fn */
+#define ILX_HC_GPU_VK_GDPA      4 /* a0 = VkDevice,   a1 = const char *name -> wrapped fn */
+#define ILX_HC_GPU_VK_PDEV_GIPA 5 /* a0 = VkInstance, a1 = const char *name -> wrapped fn */
 
 typedef struct {
     char        name[128];

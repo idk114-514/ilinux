@@ -72,3 +72,16 @@ cd guest-libs && make
 ## AI Disclosure
 
 Portions of this project — including the Apple Silicon `arm64` port, hybrid `MAP_JIT`/W^X JIT support, dynamic `AT_HWCAP` passthrough, modular Host-Call Bus, and libc-free guest bridge libraries — were developed and refined with the assistance of AI tools.
+
+## Vulkan & OpenGL (Mesa Zink) GPU Acceleration
+
+Place a native arm64 macOS Vulkan-on-Metal ICD (`libMoltenVK.dylib` or Mesa's `libvulkan_kosmickrisp.dylib`) at `../moltenvk/libMoltenVK.dylib` or point `ILX_VULKAN_ICD` to it, then run standard Linux Vulkan / OpenGL apps with our libc-free `/ilx/lib/libilx_vk_icd.so`:
+
+```sh
+# Vulkan (identifies Apple Silicon GPU via MoltenVK / KosmicKrisp)
+VK_ICD_FILENAMES=/ilx/lib/ilx_vk_icd.json ./build/ilinux /usr/bin/vulkaninfo --summary
+
+# OpenGL / OpenGL ES via Mesa Zink over Vulkan
+VK_ICD_FILENAMES=/ilx/lib/ilx_vk_icd.json GALLIUM_DRIVER=zink MESA_LOADER_DRIVER_OVERRIDE=zink \
+  ./build/ilinux /usr/bin/eglinfo -B -p surfaceless
+```

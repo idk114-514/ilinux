@@ -11,7 +11,7 @@ ILX_ROOT ?= ../../alpine-root
 LD_ELF   ?= ILX_ROOT=$(ILX_ROOT) $(ILX_BIN) /usr/bin/ld
 LDFLAGS  := -shared -nostdlib --hash-style=both -z noexecstack -z max-page-size=16384
 
-LIBS := libilx_cblas.so libilx_gpu.so
+LIBS := libilx_cblas.so libilx_gpu.so libilx_vk_icd.so
 
 all: $(LIBS)
 
@@ -23,6 +23,10 @@ libilx_cblas.so: libilx_cblas.o
 	@rm -f $<
 
 libilx_gpu.so: libilx_gpu.o
+	$(LD_ELF) $(LDFLAGS) -soname $@ -o $@ $<
+	@rm -f $<
+
+libilx_vk_icd.so: libilx_vk_icd.o
 	$(LD_ELF) $(LDFLAGS) -soname $@ -o $@ $<
 	@rm -f $<
 

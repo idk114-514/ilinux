@@ -23,7 +23,10 @@
 #include <dlfcn.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <mach-o/dyld.h>
 #include <mach/mach_time.h>
+#include <pthread.h>
 
 typedef void *ilx_id;
 typedef void *ilx_sel;
@@ -50,6 +53,186 @@ static fn_sel_register   p_sel_registerName;
 static fn_pool_push      p_pool_push;
 static fn_pool_pop       p_pool_pop;
 static uint32_t          g_has_moltenvk;
+
+/* ---- Vulkan ICD (MoltenVK / KosmicKrisp) universal thunk state ---- */
+#ifdef __aarch64__
+#define ILX_VK_STUB_MAX 1024
+void *ilx_vk_targets[ILX_VK_STUB_MAX];
+extern unsigned char ilx_vk_stub_base[];
+static int g_vk_ntargets;
+static pthread_mutex_t g_vk_lock = PTHREAD_MUTEX_INITIALIZER;
+
+typedef void *(*fn_vk_gipa)(void *inst, const char *name);
+typedef void *(*fn_vk_gdpa)(void *dev, const char *name);
+typedef int32_t (*fn_vk_negotiate)(uint32_t *ver);
+typedef int32_t (*fn_vk_create_inst)(const void *ci, const void *alloc, void *out);
+typedef void    (*fn_vk_destroy_inst)(void *inst, const void *alloc);
+typedef int32_t (*fn_vk_create_dev)(void *pdev, const void *ci, const void *alloc, void *out);
+typedef void    (*fn_vk_destroy_dev)(void *dev, const void *alloc);
+
+static int               g_vk_state;  /* 0=uninit, 1=loaded, -1=unavail */
+static fn_vk_negotiate   p_vk_negotiate;
+static fn_vk_gipa        p_vk_gipa;
+static fn_vk_gdpa        p_vk_gdpa;
+static fn_vk_gipa        p_vk_pdev_gipa;
+static fn_vk_create_inst p_vk_create_inst;
+static fn_vk_destroy_inst p_vk_destroy_inst;
+static fn_vk_create_dev  p_vk_create_dev;
+static fn_vk_destroy_dev p_vk_destroy_dev;
+
+static void *vk_wrap_fn(void *host_fn)
+{
+    if (!host_fn) return NULL;
+    pthread_mutex_lock(&g_vk_lock);
+    for (int i = 0; i < g_vk_ntargets; i++) {
+        if (ilx_vk_targets[i] == host_fn) {
+            pthread_mutex_unlock(&g_vk_lock);
+            return &ilx_vk_stub_base[(size_t)i * 8];
+        }
+    }
+    if (g_vk_ntargets >= ILX_VK_STUB_MAX) {
+        pthread_mutex_unlock(&g_vk_lock);
+        return NULL;
+    }
+    int slot = g_vk_ntargets++;
+    ilx_vk_targets[slot] = host_fn;
+    pthread_mutex_unlock(&g_vk_lock);
+    return &ilx_vk_stub_base[(size_t)slot * 8];
+}
+
+static void *vk_open_host_icd(void)
+{
+    const char *env = getenv("ILX_VULKAN_ICD");
+    if (env && env[0]) {
+        void *h = dlopen(env, RTLD_LAZY);
+        if (h) return h;
+    }
+    char exe[2048], rp[2048], cand[2048];
+    uint32_t esz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &esz) == 0) {
+        const char *p = realpath(exe, rp) ? rp : exe;
+        char dir[2048];
+        snprintf(dir, sizeof dir, "%s", p);
+        char *sl = strrchr(dir, '/');
+        if (sl) *sl = 0;
+        static const char *const rels[] = {
+            "../../moltenvk/libMoltenVK.dylib",
+            "../moltenvk/libMoltenVK.dylib",
+            "moltenvk/libMoltenVK.dylib",
+            "../../kosmickrisp/libvulkan_kosmickrisp.dylib",
+        };
+        for (size_t i = 0; i < sizeof rels / sizeof rels[0]; i++) {
+            snprintf(cand, sizeof cand, "%s/%s", dir, rels[i]);
+            void *h = dlopen(cand, RTLD_LAZY);
+            if (h) return h;
+        }
+    }
+    static const char *const sys_paths[] = {
+        "/opt/homebrew/lib/libMoltenVK.dylib",
+        "/usr/local/lib/libMoltenVK.dylib",
+        "libMoltenVK.dylib",
+        "/opt/homebrew/lib/libvulkan_kosmickrisp.dylib",
+    };
+    for (size_t i = 0; i < sizeof sys_paths / sizeof sys_paths[0]; i++) {
+        void *h = dlopen(sys_paths[i], RTLD_LAZY);
+        if (h) return h;
+    }
+    return NULL;
+}
+
+static int vk_ensure_loaded(void)
+{
+    if (g_vk_state) return g_vk_state > 0 ? 0 : -1;
+    void *h = vk_open_host_icd();
+    if (!h) { g_vk_state = -1; return -1; }
+    p_vk_negotiate = (fn_vk_negotiate)dlsym(h, "vk_icdNegotiateLoaderICDInterfaceVersion");
+    p_vk_gipa      = (fn_vk_gipa)dlsym(h, "vk_icdGetInstanceProcAddr");
+    if (!p_vk_gipa) p_vk_gipa = (fn_vk_gipa)dlsym(h, "vkGetInstanceProcAddr");
+    p_vk_gdpa      = (fn_vk_gdpa)dlsym(h, "vkGetDeviceProcAddr");
+    p_vk_pdev_gipa = (fn_vk_gipa)dlsym(h, "vk_icdGetPhysicalDeviceProcAddr");
+    if (!p_vk_gipa) { g_vk_state = -1; return -1; }
+    p_vk_create_inst  = (fn_vk_create_inst)p_vk_gipa(NULL, "vkCreateInstance");
+    g_has_moltenvk = 1;
+    g_vk_state = 1;
+    return 0;
+}
+
+static void *vk_resolve_gipa(void *inst, const char *name);
+static void *vk_resolve_gdpa(void *dev, const char *name);
+
+/* Host-side wrappers that strip guest pAllocator callbacks (NULL is spec-legal). */
+static int32_t host_vkCreateInstance(const void *ci, const void *alloc, void *out)
+{
+    (void)alloc;
+    if (!p_vk_create_inst) return -3; /* VK_ERROR_INITIALIZATION_FAILED */
+    int32_t rc = p_vk_create_inst(ci, NULL, out);
+    if (rc == 0 && out && *(void **)out) {
+        void *inst = *(void **)out;
+        if (!p_vk_destroy_inst) p_vk_destroy_inst = (fn_vk_destroy_inst)p_vk_gipa(inst, "vkDestroyInstance");
+        if (!p_vk_create_dev)   p_vk_create_dev   = (fn_vk_create_dev)p_vk_gipa(inst, "vkCreateDevice");
+        if (!p_vk_gdpa)         p_vk_gdpa         = (fn_vk_gdpa)p_vk_gipa(inst, "vkGetDeviceProcAddr");
+    }
+    return rc;
+}
+static void host_vkDestroyInstance(void *inst, const void *alloc)
+{
+    (void)alloc;
+    if (p_vk_destroy_inst) p_vk_destroy_inst(inst, NULL);
+}
+static int32_t host_vkCreateDevice(void *pdev, const void *ci, const void *alloc, void *out)
+{
+    (void)alloc;
+    if (!p_vk_create_dev) return -3;
+    int32_t rc = p_vk_create_dev(pdev, ci, NULL, out);
+    if (rc == 0 && out && *(void **)out && p_vk_gdpa && !p_vk_destroy_dev)
+        p_vk_destroy_dev = (fn_vk_destroy_dev)p_vk_gdpa(*(void **)out, "vkDestroyDevice");
+    return rc;
+}
+static void host_vkDestroyDevice(void *dev, const void *alloc)
+{
+    (void)alloc;
+    if (p_vk_destroy_dev) p_vk_destroy_dev(dev, NULL);
+}
+static void *host_vkGetInstanceProcAddr(void *inst, const char *name)
+{
+    return vk_resolve_gipa(inst, name);
+}
+static void *host_vkGetDeviceProcAddr(void *dev, const char *name)
+{
+    return vk_resolve_gdpa(dev, name);
+}
+
+static void *vk_resolve_gipa(void *inst, const char *name)
+{
+    if (!name || vk_ensure_loaded() != 0) return NULL;
+    if (strcmp(name, "vkGetInstanceProcAddr") == 0 ||
+        strcmp(name, "vk_icdGetInstanceProcAddr") == 0)
+        return vk_wrap_fn((void *)host_vkGetInstanceProcAddr);
+    if (strcmp(name, "vkGetDeviceProcAddr") == 0)
+        return vk_wrap_fn((void *)host_vkGetDeviceProcAddr);
+    if (strcmp(name, "vkCreateInstance") == 0)
+        return vk_wrap_fn((void *)host_vkCreateInstance);
+    if (strcmp(name, "vkDestroyInstance") == 0)
+        return vk_wrap_fn((void *)host_vkDestroyInstance);
+    if (strcmp(name, "vkCreateDevice") == 0)
+        return vk_wrap_fn((void *)host_vkCreateDevice);
+    if (strcmp(name, "vkDestroyDevice") == 0)
+        return vk_wrap_fn((void *)host_vkDestroyDevice);
+    void *fn = p_vk_gipa(inst, name);
+    return vk_wrap_fn(fn);
+}
+
+static void *vk_resolve_gdpa(void *dev, const char *name)
+{
+    if (!name || vk_ensure_loaded() != 0 || !p_vk_gdpa) return NULL;
+    if (strcmp(name, "vkGetDeviceProcAddr") == 0)
+        return vk_wrap_fn((void *)host_vkGetDeviceProcAddr);
+    if (strcmp(name, "vkDestroyDevice") == 0)
+        return vk_wrap_fn((void *)host_vkDestroyDevice);
+    void *fn = p_vk_gdpa(dev, name);
+    return vk_wrap_fn(fn);
+}
+#endif
 
 /* Cached compiled compute pipelines (avoids recompiling MSL on hot loops). */
 #define ILX_PSO_CACHE_MAX 8
@@ -102,16 +285,10 @@ static int gpu_ensure_loaded(void)
     g_queue = ((ilx_id (*)(ilx_id, ilx_sel))g_msg_send)(g_dev, S("newCommandQueue"));
     if (!g_queue) { g_gpu_state = -1; return -1; }
 
-    /* Optional probe for MoltenVK (Vulkan-over-Metal) in standard Homebrew/system paths. */
-    static const char *const mvk_paths[] = {
-        "/opt/homebrew/lib/libMoltenVK.dylib",
-        "/usr/local/lib/libMoltenVK.dylib",
-        "libMoltenVK.dylib",
-    };
-    for (size_t i = 0; i < sizeof mvk_paths / sizeof mvk_paths[0]; i++) {
-        void *hm = dlopen(mvk_paths[i], RTLD_LAZY);
-        if (hm) { g_has_moltenvk = 1; dlclose(hm); break; }
-    }
+    /* Probe MoltenVK / KosmicKrisp Vulkan ICD availability. */
+#ifdef __aarch64__
+    vk_ensure_loaded();
+#endif
 
     g_gpu_state = 1;
     return 0;
@@ -302,6 +479,35 @@ static int64_t mod_gpu_dispatch(uint64_t op, uint64_t a0, uint64_t a1,
         ret = 0;
         break;
     }
+
+#ifdef __aarch64__
+    case ILX_HC_GPU_VK_NEGOTIATE: {
+        uint32_t *ver = (uint32_t *)(uintptr_t)a0;
+        if (!ver) { ret = -ILX_EINVAL; break; }
+        if (vk_ensure_loaded() != 0) { ret = -ILX_ENOSYS; break; }
+        if (p_vk_negotiate) {
+            ret = (int64_t)p_vk_negotiate(ver);
+        } else {
+            if (*ver > 5) *ver = 5;
+            ret = 0;
+        }
+        break;
+    }
+    case ILX_HC_GPU_VK_GIPA:
+        ret = (int64_t)(uintptr_t)vk_resolve_gipa((void *)(uintptr_t)a0,
+                                                  (const char *)(uintptr_t)a1);
+        break;
+    case ILX_HC_GPU_VK_GDPA:
+        ret = (int64_t)(uintptr_t)vk_resolve_gdpa((void *)(uintptr_t)a0,
+                                                  (const char *)(uintptr_t)a1);
+        break;
+    case ILX_HC_GPU_VK_PDEV_GIPA: {
+        if (vk_ensure_loaded() != 0 || !p_vk_pdev_gipa) { ret = 0; break; }
+        void *fn = p_vk_pdev_gipa((void *)(uintptr_t)a0, (const char *)(uintptr_t)a1);
+        ret = (int64_t)(uintptr_t)vk_wrap_fn(fn);
+        break;
+    }
+#endif
 
     default:
         ret = -ILX_ENOSYS;

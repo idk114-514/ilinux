@@ -326,6 +326,117 @@ _ilx_hostcall_trampoline:
     ldp     x29, x30, [sp], #160
     ret
 
+#ifdef ILX_MOD_GPU
+/*
+ * Universal ARM64 -> ARM64 Vulkan host-function thunk table (1024 x 8B = 8 KB).
+ *
+ * Each Vulkan function pointer returned by vk_icdGetInstanceProcAddr /
+ * vkGetDeviceProcAddr is mapped to a unique 8-byte stub below.  When Linux
+ * guest code invokes the stub, _ilx_vk_thunk_common preserves ALL AAPCS64
+ * arguments (x0..x7, q0..q7, and up to 8 stack overflow words), switches
+ * tpidrro_el0 -> Darwin TCB and sp -> Darwin pthread stack, invokes the
+ * native MoltenVK / KosmicKrisp function directly via BLR, and restores guest
+ * state on return.  Requires zero MAP_JIT and works across Vulkan 1.0 - 1.4.
+ */
+    .p2align 4
+    .globl _ilx_vk_stub_base
+_ilx_vk_stub_base:
+    .set _vk_i, 0
+    .rept 1024
+    movz    w17, #_vk_i
+    b       _ilx_vk_thunk_common
+    .set _vk_i, _vk_i + 1
+    .endr
+
+    .p2align 4
+_ilx_vk_thunk_common:
+    sub     sp, sp, #320
+    stp     x29, x30, [sp, #0]
+    mov     x29, sp
+    stp     x18, x19, [sp, #16]
+    stp     x20, x21, [sp, #32]
+    stp     x22, x23, [sp, #48]
+    stp     x24, x25, [sp, #64]
+    stp     x26, x27, [sp, #80]
+    adrp    x16, _ilx_vk_targets@PAGE
+    add     x16, x16, _ilx_vk_targets@PAGEOFF
+    ldr     x16, [x16, x17, lsl #3]
+    stp     x28, x16, [sp, #96]     /* [sp+104] = host_fn */
+    stp     x0,  x1,  [sp, #112]
+    stp     x2,  x3,  [sp, #128]
+    stp     x4,  x5,  [sp, #144]
+    stp     x6,  x7,  [sp, #160]
+    stp     q0,  q1,  [sp, #176]
+    stp     q2,  q3,  [sp, #208]
+    stp     q4,  q5,  [sp, #240]
+    stp     q6,  q7,  [sp, #272]
+
+    mrs     x19, tpidrro_el0        /* x19 = guest_tp */
+    mov     x20, sp                 /* x20 = saved guest frame */
+    mov     x0, x20
+    add     x1, sp, #304            /* &host_sp_out */
+    bl      _ilx_hostcall_get_ctx   /* returns host_tcb in x0 */
+    mov     x21, x0                 /* x21 = host_tcb */
+    ldr     x22, [x20, #304]        /* x22 = host_sp */
+
+    cbz     x21, 1f
+    cmp     x21, x19
+    b.eq    1f
+    mov     x0, x21
+    mov     x3, #2                  /* thread_fast_set_cthread_self64 */
+    movz    x16, #0x8000, lsl #16
+    svc     #0x80
+1:
+    cbz     x22, 2f
+    sub     sp, x22, #64            /* switch to Darwin stack + copy 8 overflow args */
+    ldp     x9,  x10, [x20, #320]
+    stp     x9,  x10, [sp,  #0]
+    ldp     x9,  x10, [x20, #336]
+    stp     x9,  x10, [sp,  #16]
+    ldp     x9,  x10, [x20, #352]
+    stp     x9,  x10, [sp,  #32]
+    ldp     x9,  x10, [x20, #368]
+    stp     x9,  x10, [sp,  #48]
+2:
+    bl      _ilx_runtime_enter
+
+    ldr     x16,      [x20, #104]   /* host_fn */
+    ldp     x0,  x1,  [x20, #112]
+    ldp     x2,  x3,  [x20, #128]
+    ldp     x4,  x5,  [x20, #144]
+    ldp     x6,  x7,  [x20, #160]
+    ldp     q0,  q1,  [x20, #176]
+    ldp     q2,  q3,  [x20, #208]
+    ldp     q4,  q5,  [x20, #240]
+    ldp     q6,  q7,  [x20, #272]
+    blr     x16
+    mov     x23, x0                 /* save integer return */
+    str     q0,  [x20, #176]        /* save FP return */
+
+    bl      _ilx_runtime_leave
+
+    mov     sp, x20
+    cbz     x19, 3f
+    cmp     x19, x21
+    b.eq    3f
+    mov     x0, x19
+    mov     x3, #2
+    movz    x16, #0x8000, lsl #16
+    svc     #0x80
+3:
+    mov     x0, x23
+    ldr     q0,       [sp, #176]
+    ldr     x28,      [sp, #96]
+    ldp     x26, x27, [sp, #80]
+    ldp     x24, x25, [sp, #64]
+    ldp     x22, x23, [sp, #48]
+    ldp     x20, x21, [sp, #32]
+    ldp     x18, x19, [sp, #16]
+    ldp     x29, x30, [sp, #0]
+    add     sp, sp, #320
+    ret
+#endif /* ILX_MOD_GPU */
+
 #else /* __x86_64__ */
 
     .text

@@ -943,12 +943,28 @@ long ilx_patch_mapped(int fd, uint64_t file_off, uint64_t vaddr, uint64_t len, i
     for (int i = 0; i < eh.e_phnum; i++) {
         Elf64_Phdr *p = &ph[i];
         if (p->p_type != PT_LOAD || !(p->p_flags & PF_X) || !p->p_filesz) continue;
-        if (p->p_filesz > (32u << 20)) continue;          /* not something we patch */
+        if (p->p_filesz > (512u << 20)) continue;         /* sanity cap */
         uint64_t lo = p->p_offset > file_off ? p->p_offset : file_off;
         uint64_t hi = p->p_offset + p->p_filesz < file_off + len
                     ? p->p_offset + p->p_filesz : file_off + len;
         if (lo >= hi) continue;
 
+#ifdef __aarch64__
+        /* ARM64 instructions are fixed 4-byte words and sys_mmap already mapped
+           the private exec segment RW: rewrite directly in place (zero malloc,
+           handles 100+ MB libraries like libLLVM-19.so / libgallium / libtorch). */
+        unsigned char *dst = (unsigned char *)(uintptr_t)(vaddr + (lo - file_off));
+        size_t n = (size_t)(hi - lo);
+        ilx_image tmp;
+        memset(&tmp, 0, sizeof tmp);
+        rewrite_code(dst, n, vaddr + (lo - file_off), &tmp);
+        if (tmp.patches || tmp.prefixes) {
+            uintptr_t a = (uintptr_t)dst & ~(uintptr_t)ILX_PAGE_MASK;
+            uintptr_t b = ((uintptr_t)dst + n + (uintptr_t)ILX_PAGE_MASK) & ~(uintptr_t)ILX_PAGE_MASK;
+            __builtin___clear_cache((char *)a, (char *)b);
+            done += tmp.patches + tmp.prefixes;
+        }
+#else
         unsigned char *seg = malloc((size_t)p->p_filesz);
         unsigned char *was = malloc((size_t)p->p_filesz);
         if (!seg || !was) { free(seg); free(was); continue; }
@@ -971,13 +987,11 @@ long ilx_patch_mapped(int fd, uint64_t file_off, uint64_t vaddr, uint64_t len, i
             ilx_raw3(ILX_CLASS_UNIX | 74 /* mprotect */, (long)a, (long)(b - a), 3 /* RW */);
             memcpy(dst, seg + at, n);
             ilx_raw3(ILX_CLASS_UNIX | 74, (long)a, (long)(b - a), (long)prot);
-#ifdef __aarch64__
-            __builtin___clear_cache((char *)a, (char *)b);
-#endif
             done += tmp.patches + tmp.prefixes;
         }
         free(seg);
         free(was);
+#endif
     }
     return done;
 }
