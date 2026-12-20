@@ -13,6 +13,7 @@
  * (see ilx_trap), so libc calls such as strlen() and stat() are safe to use.
  */
 #include "ilx.h"
+#include "hostcall.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -23,6 +24,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <mach-o/dyld.h>
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -491,6 +493,7 @@ static int resolve_under_root(char *path, size_t cap, int follow, int depth)
                 strncmp(next_rem, "/dev/tty", 8) == 0 ||
                 strncmp(next_rem, "/dev/shm", 8) == 0 ||
                 strncmp(next_rem, "/host/", 6) == 0 || strcmp(next_rem, "/host") == 0 ||
+                strncmp(next_rem, "/ilx/lib/", 9) == 0 || strcmp(next_rem, "/ilx/lib") == 0 ||
                 strncmp(next_rem, "/tmp/.X11-unix", 14) == 0 ||
                 strncmp(next_rem, "/tmp/.virgl_test", 16) == 0 ||
                 under_shared(next_rem)) {
@@ -530,6 +533,12 @@ static int fs_path_depth(const char *guest, char *out, size_t outsz, int follow,
         strcpy(out, name);
         return 0;
     }
+#ifdef ILX_MOD_USB
+    if (strncmp(guest, "/dev/ttyUSB", 11) == 0 || strncmp(guest, "/dev/ttyACM", 11) == 0) {
+        if (ilx_usb_resolve_dev(guest, out, outsz) == 0) return 0;
+        return -ILX_ENOENT;
+    }
+#endif
     if (strncmp(guest, "/dev/tty", 8) == 0) {      /* darwin's own pty names */
         if (strlen(guest) + 1 > outsz) return -36;
         strcpy(out, guest);
@@ -569,6 +578,41 @@ static int fs_path_depth(const char *guest, char *out, size_t outsz, int follow,
         const char *h = guest[5] ? guest + 5 : "/";
         if (strlen(h) + 1 > outsz) return -36;
         strcpy(out, h);
+        return 0;
+    }
+    /* /ilx/lib maps to ilinux's standalone distro-independent guest-libs/
+       folder (outside the Linux rootfs, works identically on musl and glibc). */
+    if (strncmp(guest, "/ilx/lib/", 9) == 0 || strcmp(guest, "/ilx/lib") == 0) {
+        static char g_libs_dir[2048];
+        if (!g_libs_dir[0]) {
+            const char *env = getenv("ILX_LIBS");
+            if (env && env[0]) {
+                snprintf(g_libs_dir, sizeof g_libs_dir, "%s", env);
+            } else {
+                char exe[2048], rp[2048];
+                uint32_t esz = sizeof exe;
+                if (_NSGetExecutablePath(exe, &esz) == 0) {
+                    const char *p = realpath(exe, rp) ? rp : exe;
+                    char dir[2048];
+                    snprintf(dir, sizeof dir, "%s", p);
+                    char *sl = strrchr(dir, '/');
+                    if (sl) *sl = 0;
+                    char cand[2048];
+                    struct stat st;
+                    snprintf(cand, sizeof cand, "%s/guest-libs", dir);
+                    if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+                        snprintf(g_libs_dir, sizeof g_libs_dir, "%s", cand);
+                    } else {
+                        snprintf(cand, sizeof cand, "%s/../guest-libs", dir);
+                        if (realpath(cand, rp)) snprintf(g_libs_dir, sizeof g_libs_dir, "%s", rp);
+                        else snprintf(g_libs_dir, sizeof g_libs_dir, "%s", cand);
+                    }
+                }
+            }
+        }
+        if (!g_libs_dir[0]) return -ILX_ENOENT;
+        const char *rest = guest[8] ? guest + 8 : "";
+        if (snprintf(out, outsz, "%s%s", g_libs_dir, rest) >= (int)outsz) return -36;
         return 0;
     }
     /*
@@ -718,6 +762,27 @@ int ilx_fs_path_at(int dirfd, const char *guest, char *out, size_t outsz)
 /* ---------------------------------------------------------------- stat */
 /* Linux and Darwin lay their stat structures out differently; translate. */
 
+#ifdef __aarch64__
+/* Linux aarch64 struct stat (asm-generic/stat.h, 128 bytes). */
+struct lx_stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint64_t __pad1;
+    int64_t  st_size;
+    int32_t  st_blksize;
+    int32_t  __pad2;
+    int64_t  st_blocks;
+    int64_t  st_atime_sec; uint64_t st_atime_nsec;
+    int64_t  st_mtime_sec; uint64_t st_mtime_nsec;
+    int64_t  st_ctime_sec; uint64_t st_ctime_nsec;
+    uint32_t __lx_unused[2];
+};
+#else
 struct lx_stat {
     uint64_t st_dev;
     uint64_t st_ino;
@@ -735,13 +800,18 @@ struct lx_stat {
     int64_t  st_ctime_sec; uint64_t st_ctime_nsec;
     int64_t  __lx_unused[3];   /* "__unused" is a macro on Darwin */
 };
+#endif
 
 static void stat_to_linux(const struct stat *s, struct lx_stat *l)
 {
     memset(l, 0, sizeof *l);
     l->st_dev     = (uint64_t)s->st_dev;
     l->st_ino     = (uint64_t)s->st_ino;
+#ifdef __aarch64__
+    l->st_nlink   = (uint32_t)s->st_nlink;
+#else
     l->st_nlink   = (uint64_t)s->st_nlink;
+#endif
     l->st_mode    = (uint32_t)s->st_mode;
     /*
      * The guest runs as root, in the way a container does: uid 0 is what it is
@@ -757,7 +827,11 @@ static void stat_to_linux(const struct stat *s, struct lx_stat *l)
     l->st_gid     = 0;
     l->st_rdev    = (uint64_t)s->st_rdev;
     l->st_size    = (int64_t)s->st_size;
+#ifdef __aarch64__
+    l->st_blksize = (int32_t)s->st_blksize;
+#else
     l->st_blksize = (int64_t)s->st_blksize;
+#endif
     l->st_blocks  = (int64_t)s->st_blocks;
     l->st_atime_sec  = s->st_atimespec.tv_sec;  l->st_atime_nsec  = (uint64_t)s->st_atimespec.tv_nsec;
     l->st_mtime_sec  = s->st_mtimespec.tv_sec;  l->st_mtime_nsec  = (uint64_t)s->st_mtimespec.tv_nsec;
@@ -896,8 +970,14 @@ long ilx_fs_stat_host(const char *host, void *buf, int kind)
 #define LX_O_TRUNC      01000
 #define LX_O_APPEND     02000
 #define LX_O_NONBLOCK   04000
+#ifdef __aarch64__
+/* Linux aarch64 overrides O_DIRECTORY and O_NOFOLLOW (arch/arm64/include/uapi/asm/fcntl.h). */
+#define LX_O_DIRECTORY  040000
+#define LX_O_NOFOLLOW   0100000
+#else
 #define LX_O_DIRECTORY  0200000
 #define LX_O_NOFOLLOW   0400000
+#endif
 #define LX_O_CLOEXEC    02000000
 #define LX_O_SYNC       04010000
 

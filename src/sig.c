@@ -225,6 +225,27 @@ static int is_runtime_signal(int d)
  * then the 64-byte-aligned fpstate.  The handler is entered with %rsp pointing
  * at pretcode, which is why the frame must be 8 mod 16.
  */
+#ifdef __aarch64__
+/*
+ * Linux aarch64 rt_sigframe layout (arch/arm64/kernel/signal.c):
+ *   +0    siginfo_t info       (128 bytes)
+ *   +128  ucontext_t uc:
+ *           +0    uc_flags     (8)
+ *           +8    uc_link      (8)
+ *           +16   uc_stack     (24: ss_sp +0, ss_flags +8, ss_size +16)
+ *           +40   uc_sigmask   (128)
+ *           +176  uc_mcontext  (16-byte aligned: fault_addr +0, regs[31] +8,
+ *                               sp +256, pc +264, pstate +272, __reserved +288)
+ */
+#define F_INFO       0
+#define F_UC         128
+#define F_UC_FLAGS   (F_UC + 0)
+#define F_UC_LINK    (F_UC + 8)
+#define F_UC_STACK   (F_UC + 16)
+#define F_UC_SIGMASK (F_UC + 40)
+#define F_UC_MCTX    (F_UC + 176)
+#define F_END        (F_UC_MCTX + 288 + 544)   /* room for fpsimd_context + end */
+#else
 #define F_PRETCODE   0
 #define F_UC         8
 #define F_UC_FLAGS   (F_UC + 0)
@@ -236,6 +257,7 @@ static int is_runtime_signal(int d)
 #define F_INFO       (F_UC + 304)
 #define F_FPSTATE    (F_UC + 448)
 #define F_END        (F_FPSTATE + 512 + 64)
+#endif
 
 /* gregs[] order, from <asm/sigcontext.h>. */
 #define G_R8 0
@@ -421,6 +443,7 @@ static void queue_signal(const ilx_siginfo *info, uint64_t mask)
 
 /* --------------------------------------------------------------- the frame */
 
+#ifndef __aarch64__
 static void gregs_from_darwin(uint64_t *g, const x86_thread_state64_t *r)
 {
     memset(g, 0, sizeof(uint64_t) * G_N);
@@ -442,6 +465,7 @@ static void gregs_to_darwin(x86_thread_state64_t *r, const uint64_t *g)
     r->__rdx = g[G_RDX]; r->__rax = g[G_RAX]; r->__rcx = g[G_RCX];
     r->__rsp = g[G_RSP]; r->__rip = g[G_RIP]; r->__rflags = g[G_EFL];
 }
+#endif
 
 /* Plausible guest address for a signal frame?  Anything in ilinux's own image
    is not: a garbage %rsp would otherwise have us write the frame over our own
@@ -472,46 +496,43 @@ int ilx_sig_deliver(const ilx_siginfo *si, ucontext_t *uc, int force)
     int lx = si->lx_sig;
     if (lx < 1 || lx > 64) return -1;
 
+#ifdef __aarch64__
+    arm_thread_state64_t *r = &uc->uc_mcontext->__ss;
+    uint64_t cur_sp = r->__sp;
+    uint64_t cur_pc = r->__pc;
+#else
     x86_thread_state64_t *r = &uc->uc_mcontext->__ss;
+    uint64_t cur_sp = r->__rsp;
+    uint64_t cur_pc = r->__rip;
+#endif
     ilx_sigact *act = &g_act[lx];
-    uint64_t *slot = mask_slot(r->__rsp);      /* the interrupted thread's */
+    uint64_t *slot = mask_slot(cur_sp);      /* the interrupted thread's */
 
-    /* Blocked: remember it (or hand it to a signalfd) and let the trap-exit
-       path deliver it.  This check comes *before* the handler check: a blocked
-       signal stays pending on Linux even when its disposition is SIG_DFL, and
-       that is also the common signalfd case (blocked, no handler at all).
-       Synchronous faults are forced through -- blocking SIGSEGV does not stop
-       Linux from delivering it either. */
     if (!force && (*slot & (1ULL << (lx - 1)))) {
         queue_signal(si, *slot);
         sig_trace("queued (blocked)", lx);
         return 0;
     }
 
-    if (lx == LX_SIGCHLD && g_chld_dbg) chld_dbg("delivering", r->__rsp);
+    if (lx == LX_SIGCHLD && g_chld_dbg) chld_dbg("delivering", cur_sp);
     if (act->handler <= LX_SIG_IGN) return -1;          /* DFL or IGN */
 
     int on_alt = 0;
-    struct ilx_altstack *alt = alt_for(r->__rsp);
-    uint64_t top = r->__rsp;
-    /* SS_ONSTACK semantics: while a handler is running on the altstack, a
-       nested SA_ONSTACK signal must use the current (handler) stack, not the
-       top of the altstack again -- Go's SIGURG preemption nests inside its
-       own gsignal handlers, and rebuilding at the same top overwrote the
-       outer frame, so its rt_sigreturn resumed at the restorer's int3. */
+    struct ilx_altstack *alt = alt_for(cur_sp);
+    uint64_t top = cur_sp;
     if ((act->flags & LX_SA_ONSTACK) && alt->size && alt->active == 0) {
         top = alt->sp + alt->size;
         on_alt = 1;
         alt->active = 1;
     } else {
-        top -= 128;                    /* the red zone below %rsp is live data */
+        top -= 128;                    /* red zone / safety margin */
     }
     if (!plausible(top)) {
         if (ilx_trace_on()) {
             st("[ilx] sig: frame top "); sx(top);
             st(" sig "); sd(lx);
             st(" flags "); sx(act->flags);
-            st(" rsp "); sx(r->__rsp);
+            st(" sp "); sx(cur_sp);
             st(" alt "); sx(alt->sp); st("+"); sx(alt->size);
             st(" self "); sx(g_self_lo); st(".."); sx(g_self_hi);
             st(" rt "); sx(g_rt_stack_lo); st(".."); sx(g_rt_stack_hi);
@@ -520,15 +541,19 @@ int ilx_sig_deliver(const ilx_siginfo *si, ucontext_t *uc, int force)
         bad_frame("frame top", top);
         return -1;
     }
-    uint64_t frame = ((top - F_END) & ~15ULL) - 8;   /* 8 mod 16, like Linux */
+#ifdef __aarch64__
+    uint64_t frame = (top - F_END) & ~15ULL;          /* 16-byte aligned */
+#else
+    uint64_t frame = ((top - F_END) & ~15ULL) - 8;    /* 8 mod 16, like Linux */
+#endif
     if (!plausible(frame)) { bad_frame("frame", frame); return -1; }
     if (g_sigtrace) {
         char b[240], *p = b;
         p = dbg_s(p, "[ilx] frame tid="); p = dbg_d(p, (int)ilx_raw0(ILX_CLASS_UNIX | 372));
         p = dbg_s(p, " sig="); p = dbg_d(p, lx);
         p = dbg_s(p, " f="); p = dbg_x(p, frame);
-        p = dbg_s(p, " irip="); p = dbg_x(p, r->__rip);
-        p = dbg_s(p, " irsp="); p = dbg_x(p, r->__rsp);
+        p = dbg_s(p, " ipc="); p = dbg_x(p, cur_pc);
+        p = dbg_s(p, " isp="); p = dbg_x(p, cur_sp);
         p = dbg_s(p, " alt="); p = dbg_d(p, on_alt);
         p = dbg_s(p, "\n"); dbg_flush(b, p);
     }
@@ -538,7 +563,33 @@ int ilx_sig_deliver(const ilx_siginfo *si, ucontext_t *uc, int force)
 
     ilx_thread_deliver_inc();
     unsigned char *f = (unsigned char *)(uintptr_t)frame;
+    memset(f, 0, F_END);
 
+#ifdef __aarch64__
+    *(uint64_t *)(f + F_UC_FLAGS) = 0;
+    *(uint64_t *)(f + F_UC_LINK)  = 0;
+    *(uint64_t *)(f + F_UC_STACK + 0)  = on_alt ? alt->sp : 0;
+    *(uint32_t *)(f + F_UC_STACK + 8)  = on_alt ? LX_SS_ONSTACK : 0;
+    *(uint64_t *)(f + F_UC_STACK + 16) = on_alt ? alt->size : 0;
+    *(uint64_t *)(f + F_UC_SIGMASK)    = *slot;
+
+    unsigned char *mc = f + F_UC_MCTX;
+    *(uint64_t *)(mc + 0) = (uint64_t)(uintptr_t)si->addr;
+    for (int i = 0; i < 29; i++) *(uint64_t *)(mc + 8 + i * 8) = r->__x[i];
+    *(uint64_t *)(mc + 8 + 29 * 8) = r->__fp;
+    *(uint64_t *)(mc + 8 + 30 * 8) = r->__lr;
+    *(uint64_t *)(mc + 256) = r->__sp;
+    *(uint64_t *)(mc + 264) = r->__pc;
+    *(uint64_t *)(mc + 272) = (uint64_t)r->__cpsr;
+    /* FPSIMD context record inside __reserved (+288) */
+    unsigned char *fp = mc + 288;
+    *(uint32_t *)(fp + 0) = 0x46508001u; /* FPSIMD_MAGIC */
+    *(uint32_t *)(fp + 4) = 528;
+    *(uint32_t *)(fp + 8) = uc->uc_mcontext->__ns.__fpsr;
+    *(uint32_t *)(fp + 12) = uc->uc_mcontext->__ns.__fpcr;
+    memcpy(fp + 16, uc->uc_mcontext->__ns.__v, 512);
+    *(uint64_t *)(fp + 528) = 0;         /* end marker */
+#else
     *(uint64_t *)(f + F_PRETCODE) = restorer;
     *(uint64_t *)(f + F_UC_FLAGS) = 0;
     *(uint64_t *)(f + F_UC_LINK)  = 0;
@@ -553,16 +604,13 @@ int ilx_sig_deliver(const ilx_siginfo *si, ucontext_t *uc, int force)
     for (int i = 0; i < G_N; i++) *(uint64_t *)(f + F_UC_MCTX + i * 8) = g[i];
     *(uint64_t *)(f + F_UC_SIGMASK) = *slot;
 
-    /* fpstate: nothing we build here can be the interrupted thread's real FP
-       state (our own C handler has already used the SSE registers), so hand out
-       a plausible default FXSAVE image.  The registers themselves are *not*
-       lost: Darwin restores the float state when our handler returns. */
     uint64_t fp = (frame + F_FPSTATE + 63) & ~63ULL;
     memset((void *)(uintptr_t)fp, 0, 512);
     *(uint16_t *)(uintptr_t)(fp + 0)  = 0x037f;      /* fcw   */
     *(uint32_t *)(uintptr_t)(fp + 24) = 0x1f80;      /* mxcsr */
     *(uint32_t *)(uintptr_t)(fp + 28) = 0xffff;      /* mxcsr_mask */
     *(uint64_t *)(f + F_UC_FPSTATE) = fp;
+#endif
 
     /* siginfo_t, Linux layout. */
     unsigned char *info = f + F_INFO;
@@ -583,21 +631,25 @@ int ilx_sig_deliver(const ilx_siginfo *si, ucontext_t *uc, int force)
         *(uint64_t *)(info + 16) = (uint64_t)(uintptr_t)si->addr;
     }
 
-    /* Linux blocks the signal being handled (unless SA_NODEFER) plus whatever
-       the handler asked for; the frame above keeps the old mask for
-       rt_sigreturn to restore. */
     uint64_t newmask = *slot | act->mask;
     if (!(act->flags & LX_SA_NODEFER)) newmask |= 1ULL << (lx - 1);
     *slot = newmask;
     if (act->flags & LX_SA_RESETHAND) { act->handler = LX_SIG_DFL; ilx_sig_arm(lx, *slot); }
 
-    /* Finally the ucontext: return from this Darwin handler straight into the
-       guest's handler, with the arguments Linux would have passed. */
+#ifdef __aarch64__
+    r->__pc   = act->handler;
+    r->__sp   = frame;
+    r->__lr   = restorer;
+    r->__x[0] = (uint64_t)lx;
+    r->__x[1] = frame + F_INFO;
+    r->__x[2] = frame + F_UC;
+#else
     r->__rip = act->handler;
     r->__rsp = frame;
     r->__rdi = (uint64_t)lx;
     r->__rsi = frame + F_INFO;
     r->__rdx = frame + F_UC;
+#endif
 
     ilx_thread_deliver_dec();
     sig_trace("delivered", lx);
@@ -709,6 +761,41 @@ uint64_t ilx_sig_caught(void)
  */
 int ilx_sig_return(ucontext_t *uc)
 {
+#ifdef __aarch64__
+    arm_thread_state64_t *r = &uc->uc_mcontext->__ss;
+    uint64_t cur_sp = r->__sp;
+    uint64_t frame = cur_sp;
+    if (!plausible(frame)) { st("[ilx] rt_sigreturn with a wild frame\n"); return -1; }
+    const unsigned char *f = (const unsigned char *)(uintptr_t)frame;
+    const unsigned char *mc = f + F_UC_MCTX;
+    uint64_t new_sp = *(const uint64_t *)(mc + 256);
+    uint64_t new_pc = *(const uint64_t *)(mc + 264);
+    if (!plausible(new_pc) || !plausible(new_sp)) {
+        st("[ilx] rt_sigreturn frame at "); sx(frame); st(" is not sane\n");
+        return -1;
+    }
+    uint64_t *slot = mask_slot(cur_sp);
+    uint64_t mask = *(const uint64_t *)(f + F_UC_SIGMASK);
+    if (*(const uint32_t *)(f + F_UC_STACK + 8) & LX_SS_ONSTACK) {
+        struct ilx_altstack *alt = alt_for(cur_sp);
+        if (alt->active > 0) alt->active--;
+    }
+    for (int i = 0; i < 29; i++) r->__x[i] = *(const uint64_t *)(mc + 8 + i * 8);
+    r->__fp   = *(const uint64_t *)(mc + 8 + 29 * 8);
+    r->__lr   = *(const uint64_t *)(mc + 8 + 30 * 8);
+    r->__sp   = new_sp;
+    r->__pc   = new_pc;
+    r->__cpsr = (uint32_t)*(const uint64_t *)(mc + 272);
+    const unsigned char *fp = mc + 288;
+    if (*(const uint32_t *)(fp + 0) == 0x46508001u) {
+        uc->uc_mcontext->__ns.__fpsr = *(const uint32_t *)(fp + 8);
+        uc->uc_mcontext->__ns.__fpcr = *(const uint32_t *)(fp + 12);
+        memcpy(uc->uc_mcontext->__ns.__v, fp + 16, 512);
+    }
+    *slot = mask;
+    sig_trace("return", 0);
+    return 0;
+#else
     x86_thread_state64_t *r = &uc->uc_mcontext->__ss;
     uint64_t frame = r->__rsp - 8;
     if (!plausible(frame)) { st("[ilx] rt_sigreturn with a wild frame\n"); return -1; }
@@ -743,6 +830,7 @@ int ilx_sig_return(ucontext_t *uc)
     *slot = mask;
     sig_trace("return", 0);
     return 0;
+#endif
 }
 
 /* ------------------------------------------------------- the Darwin side */
@@ -820,7 +908,11 @@ static void ilx_sig_async(int dsig, siginfo_t *si, void *vctx)
        installed -- see the note in thread.c.  The globals describe the main
        thread, and using them here moved a guest thread's TLS onto the main
        thread's block the first time a signal was delivered to it. */
+#ifdef __aarch64__
+    uint64_t guest_rsp = uc->uc_mcontext->__ss.__sp;
+#else
     uint64_t guest_rsp = uc->uc_mcontext->__ss.__rsp;
+#endif
 
     ilx_siginfo info;
     info_from_darwin(dsig, si, &info);
@@ -1229,7 +1321,11 @@ static int poke_thread_allowing(int lx)
 int ilx_sig_deliver_ready(ucontext_t *uc)
 {
     if (!g_pending) return 0;
+#ifdef __aarch64__
+    uint64_t rsp = uc->uc_mcontext->__ss.__sp;
+#else
     uint64_t rsp = uc->uc_mcontext->__ss.__rsp;
+#endif
     uint64_t *slot = mask_slot(rsp);
     uint64_t mask = *slot;
 
@@ -1311,7 +1407,7 @@ int ilx_sig_install_new_altstack(void **base_out, size_t *len_out)
 {
     if (base_out) *base_out = NULL;
     if (len_out) *len_out = 0;
-    size_t page = 4096;
+    size_t page = (size_t)ILX_PAGE_SIZE;
     size_t total = RT_STACK_SIZE + page;
     char *m = mmap(NULL, total, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON, -1, 0);
@@ -1372,7 +1468,7 @@ void ilx_sig_init(void)
 
     /* One extra page below the stack, made inaccessible: overrunning the signal
        stack faults here instead of quietly eating the runtime's globals. */
-    size_t page = 4096;
+    size_t page = (size_t)ILX_PAGE_SIZE;
     char *m = mmap(NULL, RT_STACK_SIZE + page, PROT_READ | PROT_WRITE,
                    MAP_PRIVATE | MAP_ANON, -1, 0);
     if (m == MAP_FAILED) {

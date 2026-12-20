@@ -31,6 +31,30 @@
  */
 #include "ilx.h"
 
+#ifdef __aarch64__
+/* ptrace is x86_64-only for now; stub cleanly on arm64. */
+long ilx_ptrace(int request, int pid, void *addr, void *data) { (void)request; (void)pid; (void)addr; (void)data; return -ILX_ENOSYS; }
+void ilx_ptrace_init_from_env(void) {}
+int  ilx_ptrace_traced(void) { return 0; }
+void ilx_ptrace_note_nr(uint64_t nr) { (void)nr; }
+int  ilx_ptrace_entry_stopped(void) { return 0; }
+int  ilx_ptrace_mode(void) { return 0; }
+long ilx_ptrace_stop(ucontext_t *uc, int reason, int sig, long status) { (void)uc; (void)reason; (void)sig; (void)status; return 0; }
+void ilx_ptrace_exec_stop(uint64_t entry, uint64_t sp) { (void)entry; (void)sp; }
+void ilx_ptrace_exec_exit_stop(uint64_t entry, uint64_t sp) { (void)entry; (void)sp; }
+int  ilx_ptrace_exec_entry_pending(void) { return 0; }
+void ilx_ptrace_exit_event(int status) { (void)status; }
+int  ilx_ptrace_options(void) { return 0; }
+void ilx_ptrace_fork_child(void) {}
+int  ilx_ptrace_fault_stop(ucontext_t *uc, int sig) { (void)uc; (void)sig; return 0; }
+int  ilx_ptrace_take_resume_sig(void) { return 0; }
+void ilx_ptrace_publish_auxv(void) {}
+void ilx_ptrace_exit_stop(int status) { (void)status; }
+int  ilx_ptrace_is_child(int pid) { (void)pid; return 0; }
+long ilx_ptrace_wait(int pid, int options, int *status, int *real) { (void)pid; (void)options; (void)status; if (real) *real = 1; return 0; }
+long ilx_ptrace_wait_any(int options, int *status, int *out_pid, int *real, int *from_kernel) { (void)options; (void)status; (void)out_pid; (void)from_kernel; if (real) *real = 1; return 0; }
+#else
+
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -1258,3 +1282,5 @@ long ilx_ptrace(int request, int pid, void *addr, void *data)
         return -ILX_ENOSYS;
     }
 }
+
+#endif /* !__aarch64__ */

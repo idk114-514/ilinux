@@ -1,16 +1,333 @@
 /*
- * raw.S - the single place where ilinux talks to the Darwin kernel.
- *
- * This used to be inline asm, but clang 4.2 would sometimes allocate the "=r"
- * flags output and the "=a" return value to the same register, so `popq` ate the
- * syscall's return value and callers saw rflags (0x202, 0x206, ...) instead of a
- * result.  Hand-written asm cannot be mis-allocated.
- *
- *   long ilx_rawcall(long nr, const long args[6]);
- *        rax = nr, rdi/rsi/rdx/r10/r8/r9 = args[0..5]
- *        returns the raw rax; ilx_rawcall_cf holds the carry flag
- *        (Darwin reports errors by setting carry with rax = errno)
+ * raw.S - low-level kernel call, context resume, and vDSO assembly.
+ * Supports both x86_64 and arm64 (Apple Silicon) macOS.
  */
+#ifdef __aarch64__
+
+    .text
+    .p2align 2
+
+/*
+ * long ilx_rawcall(long nr, const long args[6]);
+ *   x0 = Darwin BSD syscall number (passed in x16)
+ *   x1 = pointer to args[0..5]
+ *   Carry flag (C=1) indicates error with errno in x0.
+ */
+    .globl _ilx_rawcall
+_ilx_rawcall:
+    mov     x16, x0
+    mov     x9, x1
+    ldp     x0, x1, [x9, #0]
+    ldp     x2, x3, [x9, #16]
+    ldp     x4, x5, [x9, #32]
+    svc     #0x80
+    cset    w9, cs
+    adrp    x10, _ilx_rawcall_cf@PAGE
+    strb    w9, [x10, _ilx_rawcall_cf@PAGEOFF]
+    ret
+
+/*
+ * ilx_child_restack - move a clone(CLONE_VFORK) child onto its caller-supplied stack.
+ */
+    .globl _ilx_child_restack
+_ilx_child_restack:
+    adrp    x16, _g_child_stack@PAGE
+    ldr     x16, [x16, _g_child_stack@PAGEOFF]
+    mov     sp, x16
+    adrp    x16, _g_child_resume@PAGE
+    ldr     x16, [x16, _g_child_resume@PAGEOFF]
+    br      x16
+
+/*
+ * ilx_sig_restorer - default signal return trampoline (aarch64 __NR_rt_sigreturn = 139).
+ * Uses brk #0x11 (same opcode as a patched svc #0).
+ */
+    .globl _ilx_sig_restorer
+_ilx_sig_restorer:
+    mov     x8, #139
+    brk     #0x11
+    brk     #0x99
+
+/*
+ * ilx_call_on_stack(void *stack_top, void (*fn)(void *), void *arg)
+ */
+    .globl _ilx_call_on_stack
+_ilx_call_on_stack:
+    mov     sp, x0
+    mov     x29, #0
+    mov     x30, #0
+    mov     x0, x2
+    br      x1
+
+/*
+ * ilx_thread_resume(const uint64_t *regs, uint64_t pc, uint64_t sp, uint64_t ret0)
+ *   regs[0..30] = x0..x30, regs[31] = cpsr (NZCV).
+ */
+    .globl _ilx_thread_resume
+_ilx_thread_resume:
+    mov     x16, x0
+    mov     x17, x1
+    mov     sp, x2
+    mov     x0, x3
+    ldr     x9, [x16, #248]
+    msr     nzcv, x9
+    ldr     x1, [x16, #8]
+    ldp     x2,  x3,  [x16, #16]
+    ldp     x4,  x5,  [x16, #32]
+    ldp     x6,  x7,  [x16, #48]
+    ldp     x8,  x9,  [x16, #64]
+    ldp     x10, x11, [x16, #80]
+    ldp     x12, x13, [x16, #96]
+    ldp     x14, x15, [x16, #112]
+    ldp     x18, x19, [x16, #144]
+    ldp     x20, x21, [x16, #160]
+    ldp     x22, x23, [x16, #176]
+    ldp     x24, x25, [x16, #192]
+    ldp     x26, x27, [x16, #208]
+    ldp     x28, x29, [x16, #224]
+    ldr     x30, [x16, #240]
+    br      x17
+
+/*
+ * ilx_fork_resume(const uint64_t regs[34], const void *neon_state)
+ *   regs[0..30] = x0..x30, regs[31] = sp, regs[32] = pc, regs[33] = cpsr
+ *   neon_state  = arm_neon_state64_t (q0..q31 at +0, fpsr at +512, fpcr at +516)
+ */
+    .globl _ilx_fork_resume
+_ilx_fork_resume:
+    cbz     x1, 1f
+    ldp     q0,  q1,  [x1, #0]
+    ldp     q2,  q3,  [x1, #32]
+    ldp     q4,  q5,  [x1, #64]
+    ldp     q6,  q7,  [x1, #96]
+    ldp     q8,  q9,  [x1, #128]
+    ldp     q10, q11, [x1, #160]
+    ldp     q12, q13, [x1, #192]
+    ldp     q14, q15, [x1, #224]
+    ldp     q16, q17, [x1, #256]
+    ldp     q18, q19, [x1, #288]
+    ldp     q20, q21, [x1, #320]
+    ldp     q22, q23, [x1, #352]
+    ldp     q24, q25, [x1, #384]
+    ldp     q26, q27, [x1, #416]
+    ldp     q28, q29, [x1, #448]
+    ldp     q30, q31, [x1, #480]
+    ldr     w9, [x1, #512]
+    msr     fpsr, x9
+    ldr     w9, [x1, #516]
+    msr     fpcr, x9
+1:
+    mov     x16, x0
+    ldr     x9, [x16, #248]         /* sp */
+    mov     sp, x9
+    ldr     x17, [x16, #256]        /* resume pc */
+    ldr     x9, [x16, #264]         /* cpsr */
+    msr     nzcv, x9
+    ldp     x0,  x1,  [x16, #0]
+    ldp     x2,  x3,  [x16, #16]
+    ldp     x4,  x5,  [x16, #32]
+    ldp     x6,  x7,  [x16, #48]
+    ldp     x8,  x9,  [x16, #64]
+    ldp     x10, x11, [x16, #80]
+    ldp     x12, x13, [x16, #96]
+    ldp     x14, x15, [x16, #112]
+    ldp     x18, x19, [x16, #144]
+    ldp     x20, x21, [x16, #160]
+    ldp     x22, x23, [x16, #176]
+    ldp     x24, x25, [x16, #192]
+    ldp     x26, x27, [x16, #208]
+    ldp     x28, x29, [x16, #224]
+    ldr     x30, [x16, #240]
+    br      x17
+
+/*
+ * Position-independent Linux aarch64 vDSO code (copied to page + 0x700 by
+ * vdso.c; calibration struct ilx_vdso_data lives at page + 0xf00 = +0x800).
+ * Uses cntvct_el0 (24 MHz on Apple Silicon) with zero syscalls and zero stack.
+ */
+    .globl _ilx_vdso_code_start
+    .globl _ilx_vdso_clock_gettime
+    .globl _ilx_vdso_gettimeofday
+    .globl _ilx_vdso_clock_getres
+    .globl _ilx_vdso_rt_sigreturn
+    .globl _ilx_vdso_code_end
+
+    .p2align 4
+_ilx_vdso_code_start:
+
+_ilx_vdso_clock_gettime:
+    adr     x8, _ilx_vdso_code_start
+    add     x8, x8, #0x800
+    cmp     w0, #0                  /* CLOCK_REALTIME */
+    b.eq    1f
+    cmp     w0, #5                  /* CLOCK_REALTIME_COARSE */
+    b.eq    1f
+    cmp     w0, #1                  /* CLOCK_MONOTONIC */
+    b.eq    2f
+    cmp     w0, #4                  /* CLOCK_MONOTONIC_RAW */
+    b.eq    2f
+    cmp     w0, #6                  /* CLOCK_MONOTONIC_COARSE */
+    b.eq    2f
+    cmp     w0, #7                  /* CLOCK_BOOTTIME */
+    b.eq    2f
+    mov     x8, #113                /* fallback: aarch64 __NR_clock_gettime */
+    brk     #0x11
+    ret
+1:
+    ldr     x9, [x8, #16]           /* real_ns_base */
+    b       3f
+2:
+    ldr     x9, [x8, #8]            /* mono_ns_base */
+3:
+    cbz     x1, 4f
+    mrs     x10, cntvct_el0
+    ldr     x11, [x8, #0]           /* cnt_base */
+    subs    x10, x10, x11
+    csel    x10, x10, xzr, hs
+    ldr     x11, [x8, #24]          /* mult = (1e9 << 32) / cntfrq */
+    mul     x12, x10, x11
+    umulh   x13, x10, x11
+    lsr     x12, x12, #32
+    orr     x10, x12, x13, lsl #32  /* (dt * mult) >> 32 */
+    add     x10, x10, x9
+    movz    x11, #0xca00
+    movk    x11, #0x3b9a, lsl #16   /* 1000000000 */
+    udiv    x12, x10, x11           /* sec */
+    msub    x13, x12, x11, x10      /* nsec */
+    stp     x12, x13, [x1]
+    mov     x0, #0
+    ret
+4:
+    mov     x0, #-14                /* -EFAULT */
+    ret
+
+    .p2align 4
+_ilx_vdso_gettimeofday:
+    cbz     x1, 1f
+    str     xzr, [x1]               /* zero struct timezone */
+1:
+    cbz     x0, 2f
+    adr     x8, _ilx_vdso_code_start
+    add     x8, x8, #0x800
+    mrs     x10, cntvct_el0
+    ldr     x11, [x8, #0]
+    subs    x10, x10, x11
+    csel    x10, x10, xzr, hs
+    ldr     x11, [x8, #24]
+    mul     x12, x10, x11
+    umulh   x13, x10, x11
+    lsr     x12, x12, #32
+    orr     x10, x12, x13, lsl #32
+    ldr     x9, [x8, #16]           /* real_ns_base */
+    add     x10, x10, x9
+    movz    x11, #0xca00
+    movk    x11, #0x3b9a, lsl #16   /* 1000000000 */
+    udiv    x12, x10, x11           /* tv_sec */
+    msub    x13, x12, x11, x10      /* rem nsec */
+    mov     x11, #1000
+    udiv    x13, x13, x11           /* tv_usec */
+    stp     x12, x13, [x0]
+2:
+    mov     x0, #0
+    ret
+
+    .p2align 4
+_ilx_vdso_clock_getres:
+    cbz     x1, 1f
+    mov     x9, #1
+    stp     xzr, x9, [x1]
+1:
+    mov     x0, #0
+    ret
+
+    .p2align 4
+_ilx_vdso_rt_sigreturn:
+    mov     x8, #139
+    brk     #0x11
+    brk     #0x99
+
+_ilx_vdso_code_end:
+
+/*
+ * int64_t ilx_hostcall_trampoline(uint64_t mod_id, uint64_t op_id,
+ *                                 uint64_t a0, uint64_t a1,
+ *                                 uint64_t a2, uint64_t a3,
+ *                                 uint64_t a4, uint64_t a5);
+ *
+ * Direct userland guest -> Darwin host bridge (NO SIGTRAP / signal handler):
+ *   1. Saves guest callee-saved regs (x18..x30), sp, tpidrro_el0, and args.
+ *   2. Resolves this thread's Darwin host_tcb and Darwin pthread host_sp.
+ *   3. Switches tpidrro_el0 -> host_tcb via machdep fast trap (svc #0x80)
+ *      and switches sp -> host_sp (authentic Darwin stack).
+ *   4. Calls ilx_hostcall_dispatch() in full normal macOS C thread context
+ *      (safe for GCD, Accelerate/AMX, Metal GPU, IOKit, CoreML, etc.).
+ *   5. Restores guest sp, tpidrro_el0, and x18..x30, returning x0.
+ */
+    .p2align 4
+    .globl _ilx_hostcall_trampoline
+_ilx_hostcall_trampoline:
+    stp     x29, x30, [sp, #-160]!
+    mov     x29, sp
+    stp     x18, x19, [sp, #16]
+    stp     x20, x21, [sp, #32]
+    stp     x22, x23, [sp, #48]
+    stp     x24, x25, [sp, #64]
+    stp     x26, x27, [sp, #80]
+    str     x28,      [sp, #96]
+    stp     x0,  x1,  [sp, #112]
+    stp     x2,  x3,  [sp, #128]
+    stp     x4,  x5,  [sp, #144]
+    mov     x26, x6
+    mov     x27, x7
+
+    mrs     x19, tpidrro_el0        /* x19 = guest_tp */
+    mov     x20, sp                 /* x20 = saved guest frame */
+    mov     x0, x20
+    add     x1, sp, #104            /* &host_sp_out */
+    bl      _ilx_hostcall_get_ctx   /* returns host_tcb in x0 */
+    mov     x21, x0                 /* x21 = host_tcb */
+    ldr     x22, [x20, #104]        /* x22 = host_sp */
+
+    cbz     x21, 1f
+    cmp     x21, x19
+    b.eq    1f
+    mov     x0, x21
+    mov     x3, #2                  /* thread_fast_set_cthread_self64 */
+    movz    x16, #0x8000, lsl #16
+    svc     #0x80
+1:
+    cbz     x22, 2f
+    mov     sp, x22
+2:
+    ldp     x0, x1, [x20, #112]
+    ldp     x2, x3, [x20, #128]
+    ldp     x4, x5, [x20, #144]
+    mov     x6, x26
+    mov     x7, x27
+    bl      _ilx_hostcall_dispatch
+    mov     x23, x0
+
+    mov     sp, x20
+    cbz     x19, 3f
+    cmp     x19, x21
+    b.eq    3f
+    mov     x0, x19
+    mov     x3, #2
+    movz    x16, #0x8000, lsl #16
+    svc     #0x80
+3:
+    mov     x0, x23
+    ldr     x28,      [sp, #96]
+    ldp     x26, x27, [sp, #80]
+    ldp     x24, x25, [sp, #64]
+    ldp     x22, x23, [sp, #48]
+    ldp     x20, x21, [sp, #32]
+    ldp     x18, x19, [sp, #16]
+    ldp     x29, x30, [sp], #160
+    ret
+
+#else /* __x86_64__ */
+
     .text
     .globl _ilx_rawcall
 _ilx_rawcall:
@@ -28,28 +345,7 @@ _ilx_rawcall:
     popq    %rbx
     ret
 
-/* ilx_rawcall_cf is defined in gs.c (C is easier than .zerofill here). */
-
-/*
- * ilx_sig_restorer - the return path for a guest signal handler.
- *
- * Linux handlers do not return; they `ret` into a restorer that issues
- * rt_sigreturn.  glibc always supplies one (SA_RESTORER), but a guest that
- * raises a signal by hand need not, so the frame we build points here instead.
- * The byte pair is the same `int3;nop` a rewritten syscall has, which is
- * exactly what the trap handler looks for; 15 is __NR_rt_sigreturn.
- */
     .globl _ilx_sig_restorer
-/*
- * Where a clone() child goes to pick up the stack its caller gave it.
- *
- * This has to touch *no* register but %rsp and %rip.  glibc's clone3 wrapper
- * keeps the function to call in %rdx and its argument in %r8 across the syscall,
- * and its child path goes straight to `call *%rdx` -- no stack preparation at
- * all.  An earlier version of this stub was written as an inline-asm statement
- * with "r" operands, which let the compiler pick the registers: it picked %rdx,
- * and the child called the *stack address* it had just been handed.
- */
     .globl _ilx_child_restack
 _ilx_child_restack:
     movq    _g_child_stack(%rip), %rsp
@@ -61,14 +357,6 @@ _ilx_sig_restorer:
     nop
     ud2
 
-/*
- * ilx_call_on_stack(void *stack_top, void (*fn)(void *), void *arg)
- *
- * Run fn(arg) on a different stack and never come back.  Needed by execve: the
- * new guest stack is mapped with MAP_FIXED over the region the trap handler is
- * currently standing on, so the mmap return address gets popped off a fresh
- * zeroed stack -- which is how "rip=0" crashes happened (see src/probe/trap.c).
- */
     .globl _ilx_call_on_stack
 _ilx_call_on_stack:
     movq    %rdi, %rax              /* stack top   */
@@ -78,24 +366,6 @@ _ilx_call_on_stack:
     xorq    %rbp, %rbp
     jmpq    *%r11
 
-/*
- * ilx_thread_resume(const uint64_t *regs, uint64_t rip, uint64_t rsp, uint64_t rax)
- *
- * Start a guest thread.  The caller has already pointed %gs at that thread's
- * Linux thread pointer; this restores the register state the clone syscall's
- * child must see (glibc keeps the start routine and its argument in r8/r9
- * across the call), moves onto the stack clone() was given, makes the syscall's
- * return value 0 and jumps back to the instruction after the syscall -- which
- * is glibc's own clone wrapper, so it calls the start routine and exits when
- * that returns.  Never returns.
- *
- * The order matters: the stack is switched first and the two values that are
- * not part of the saved state (the new rip and the new rax) are parked on the
- * new stack, because every other register is about to be overwritten by the
- * restore -- including the ones holding them.  (The first version of this used
- * r8 as both the table pointer and a restored register, which sent guest
- * threads into the middle of a Darwin library.)
- */
     .globl _ilx_thread_resume
 _ilx_thread_resume:
     movq    %rdx, %rsp              /* onto the guest's stack      */
@@ -122,18 +392,6 @@ _ilx_thread_resume:
     jmpq    *%r11
     hlt
 
-/*
- * ilx_fork_resume(const uint64_t regs[17], const void *fxstate)
- *
- * Resume a fork()/vfork()/clone() child directly in guest code without
- * returning through Darwin's _sigtramp/sigreturn.  On macOS 11+, XNU assigns
- * a new per-process sigreturn token in fork(), so returning through _sigtramp
- * in the child fails sigreturn() with EINVAL and aborts with ud2 (SIGILL).
- *
- * Does not touch the guest stack or its 128-byte red zone: rflags is loaded
- * while still on the runtime stack, and %rcx / %r11 carry resume_rip / rflags
- * as required by the Linux x86_64 syscall ABI.  Never returns.
- */
     .globl _ilx_fork_resume
 _ilx_fork_resume:
     testq   %rsi, %rsi
@@ -161,11 +419,6 @@ _ilx_fork_resume:
     jmpq    *%rcx
     hlt
 
-/*
- * Position-independent Linux x86_64 vDSO code (copied to page + 0x700 by
- * vdso.c; calibration struct ilx_vdso_data lives at page + 0xf00 = +0x800).
- * Uses only caller-saved registers, zero stack, zero %gs accesses.
- */
     .globl _ilx_vdso_code_start
     .globl _ilx_vdso_clock_gettime
     .globl _ilx_vdso_gettimeofday
@@ -179,27 +432,27 @@ _ilx_vdso_code_start:
 _ilx_vdso_clock_gettime:
     leaq    _ilx_vdso_code_start(%rip), %r8
     addq    $0x800, %r8
-    cmpl    $0, %edi                /* CLOCK_REALTIME */
+    cmpl    $0, %edi
     je      1f
-    cmpl    $5, %edi                /* CLOCK_REALTIME_COARSE */
+    cmpl    $5, %edi
     je      1f
-    cmpl    $1, %edi                /* CLOCK_MONOTONIC */
+    cmpl    $1, %edi
     je      2f
-    cmpl    $4, %edi                /* CLOCK_MONOTONIC_RAW */
+    cmpl    $4, %edi
     je      2f
-    cmpl    $6, %edi                /* CLOCK_MONOTONIC_COARSE */
+    cmpl    $6, %edi
     je      2f
-    cmpl    $7, %edi                /* CLOCK_BOOTTIME */
+    cmpl    $7, %edi
     je      2f
-    movl    $228, %eax              /* fallback: __NR_clock_gettime */
+    movl    $228, %eax
     int3
     nop
     ret
 1:
-    movq    16(%r8), %r9            /* real_ns_base */
+    movq    16(%r8), %r9
     jmp     3f
 2:
-    movq    8(%r8), %r9             /* mono_ns_base */
+    movq    8(%r8), %r9
 3:
     testq   %rsi, %rsi
     jz      4f
@@ -210,8 +463,8 @@ _ilx_vdso_clock_gettime:
     jnb     5f
     xorl    %eax, %eax
 5:
-    mulq    24(%r8)                 /* rdx:rax = dt * mult */
-    shrdq   $32, %rdx, %rax         /* rax = (dt * mult) >> 32 */
+    mulq    24(%r8)
+    shrdq   $32, %rdx, %rax
     addq    %r9, %rax
     xorl    %edx, %edx
     movl    $1000000000, %ecx
@@ -221,14 +474,14 @@ _ilx_vdso_clock_gettime:
     xorl    %eax, %eax
     ret
 4:
-    movq    $-14, %rax              /* -EFAULT */
+    movq    $-14, %rax
     ret
 
     .p2align 4
 _ilx_vdso_gettimeofday:
     testq   %rsi, %rsi
     jz      1f
-    movq    $0, 0(%rsi)             /* zero struct timezone */
+    movq    $0, 0(%rsi)
 1:
     testq   %rdi, %rdi
     jz      3f
@@ -243,16 +496,16 @@ _ilx_vdso_gettimeofday:
 2:
     mulq    24(%r8)
     shrdq   $32, %rdx, %rax
-    addq    16(%r8), %rax           /* real_ns_base */
+    addq    16(%r8), %rax
     xorl    %edx, %edx
     movl    $1000000000, %ecx
     divq    %rcx
-    movq    %rax, 0(%rdi)           /* tv_sec */
+    movq    %rax, 0(%rdi)
     movq    %rdx, %rax
     xorl    %edx, %edx
     movl    $1000, %ecx
     divq    %rcx
-    movq    %rax, 8(%rdi)           /* tv_usec */
+    movq    %rax, 8(%rdi)
 3:
     xorl    %eax, %eax
     ret
@@ -295,10 +548,6 @@ _ilx_vdso_getcpu:
 
 _ilx_vdso_code_end:
 
-/*
- * Reserve 0x400000..0x10000000 (252 MB) as a zero-file-size PROT_NONE Mach-O
- * segment at load time, before dyld / libSystem / libmalloc initialize.
- * This keeps Darwin's malloc zones completely out of the non-PIE Linux ELF
- * address range on every macOS version (10.8 through 15+).
- */
     .zerofill __ILX_LOW, __reserve, _ilx_low_reserve, 0xfc00000, 12
+
+#endif

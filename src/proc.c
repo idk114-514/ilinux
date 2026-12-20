@@ -442,6 +442,7 @@ static void gen_meminfo(buf *b)
 
 /* Darwin names CPU features in its own spelling; Linux users (glibc ifunc,
    lscpu, OpenMP) look for these.  Order in the output does not matter. */
+#ifndef __aarch64__
 static const struct { const char *apple, *lin; } g_feat[] = {
     { "FPU", "fpu" }, { "VME", "vme" }, { "DE", "de" }, { "PSE", "pse" },
     { "TSC", "tsc" }, { "MSR", "msr" }, { "PAE", "pae" }, { "MCE", "mce" },
@@ -518,7 +519,123 @@ static void feat_parse(char names[][32], int *n, const char *list)
             if (!strcasecmp(p, g_feat[i].apple)) { feat_add(names, n, g_feat[i].lin); break; }
     }
 }
+#endif
 
+#ifdef __aarch64__
+/*
+ * Dynamic Apple Silicon / Darwin ARM64 feature detection -> Linux HWCAP / HWCAP2
+ * and /proc/cpuinfo "Features".  Every bit is queried at runtime via sysctlbyname
+ * (no chip model hardcoding), so newer Silicon (M2/M3/M4+ with BF16/I8MM/AFP/...)
+ * automatically exposes its supported EL0 ISA extensions.
+ *
+ * Intentionally omitted:
+ *   - HWCAP_CPUID (bit 11): XNU does not emulate EL0 `mrs id_aa64*_el1` traps.
+ *   - PACA/PACG (bits 30-31), BTI, MTE, SME: require kernel ABI/page-table state.
+ */
+typedef struct {
+    const char *sysctl1;     /* modern macOS 12+ hw.optional.arm.FEAT_* key */
+    const char *sysctl2;     /* legacy macOS 11 fallback key (or NULL)      */
+    int         which;       /* 1 = AT_HWCAP, 2 = AT_HWCAP2                 */
+    int         bit;         /* Linux bit position                          */
+    const char *name;        /* /proc/cpuinfo Features token                */
+} arm64_cap_entry;
+
+static const arm64_cap_entry g_arm64_caps[] = {
+    { "hw.optional.floatingpoint",      NULL,                              1,  0, "fp"       },
+    { "hw.optional.AdvSIMD",            "hw.optional.neon",                1,  1, "asimd"    },
+    { "hw.optional.arm.FEAT_AES",       NULL,                              1,  3, "aes"      },
+    { "hw.optional.arm.FEAT_PMULL",     NULL,                              1,  4, "pmull"    },
+    { "hw.optional.arm.FEAT_SHA1",      NULL,                              1,  5, "sha1"     },
+    { "hw.optional.arm.FEAT_SHA256",    NULL,                              1,  6, "sha2"     },
+    { "hw.optional.arm.FEAT_CRC32",     "hw.optional.armv8_crc32",         1,  7, "crc32"    },
+    { "hw.optional.arm.FEAT_LSE",       "hw.optional.armv8_1_atomics",     1,  8, "atomics"  },
+    { "hw.optional.arm.FEAT_FP16",      "hw.optional.neon_fp16",           1,  9, "fphp"     },
+    { "hw.optional.arm.FEAT_FP16",      "hw.optional.neon_fp16",           1, 10, "asimdhp"  },
+    { "hw.optional.arm.FEAT_RDM",       NULL,                              1, 12, "asimdrdm" },
+    { "hw.optional.arm.FEAT_JSCVT",     NULL,                              1, 13, "jscvt"    },
+    { "hw.optional.arm.FEAT_FCMA",      NULL,                              1, 14, "fcma"     },
+    { "hw.optional.arm.FEAT_LRCPC",     NULL,                              1, 15, "lrcpc"    },
+    { "hw.optional.arm.FEAT_DPB",       NULL,                              1, 16, "dcpop"    },
+    { "hw.optional.arm.FEAT_SHA3",      "hw.optional.armv8_2_sha3",        1, 17, "sha3"     },
+    { "hw.optional.arm.FEAT_DotProd",   NULL,                              1, 20, "asimddp"  },
+    { "hw.optional.arm.FEAT_SHA512",    "hw.optional.armv8_2_sha512",      1, 21, "sha512"   },
+    { "hw.optional.arm.FEAT_FHM",       "hw.optional.armv8_2_fhm",         1, 23, "asimdfhm" },
+    { "hw.optional.arm.FEAT_DIT",       NULL,                              1, 24, "dit"      },
+    { "hw.optional.arm.FEAT_LSE2",      NULL,                              1, 25, "uscat"    },
+    { "hw.optional.arm.FEAT_LRCPC2",    NULL,                              1, 26, "ilrcpc"   },
+    { "hw.optional.arm.FEAT_FlagM",     NULL,                              1, 27, "flagm"    },
+    { "hw.optional.arm.FEAT_SSBS",      NULL,                              1, 28, "ssbs"     },
+    { "hw.optional.arm.FEAT_SB",        NULL,                              1, 29, "sb"       },
+    { "hw.optional.arm.FEAT_DPB2",      NULL,                              2,  0, "dcpodp"   },
+    { "hw.optional.arm.FEAT_FlagM2",    NULL,                              2,  7, "flagm2"   },
+    { "hw.optional.arm.FEAT_FRINTTS",   NULL,                              2,  8, "frint"    },
+    { "hw.optional.arm.FEAT_I8MM",      NULL,                              2, 13, "i8mm"     },
+    { "hw.optional.arm.FEAT_BF16",      NULL,                              2, 14, "bf16"     },
+    { "hw.optional.arm.FEAT_AFP",       NULL,                              2, 20, "afp"      },
+    { "hw.optional.arm.FEAT_RPRES",     NULL,                              2, 21, "rpres"    },
+};
+
+static int arm64_has_cap(const arm64_cap_entry *c)
+{
+    if (c->sysctl1 && sysctl_int(c->sysctl1, 0) > 0) return 1;
+    if (c->sysctl2 && sysctl_int(c->sysctl2, 0) > 0) return 1;
+    return 0;
+}
+
+void ilx_arm64_hwcaps(uint64_t *hwcap, uint64_t *hwcap2)
+{
+    static int probed;
+    static uint64_t c1, c2;
+    if (!probed) {
+        c1 = 0x3ULL; /* FP | ASIMD are mandatory in ARMv8-A */
+        c2 = 0;
+        for (size_t i = 0; i < sizeof g_arm64_caps / sizeof g_arm64_caps[0]; i++) {
+            if (arm64_has_cap(&g_arm64_caps[i])) {
+                if (g_arm64_caps[i].which == 1) c1 |= (1ULL << g_arm64_caps[i].bit);
+                else                            c2 |= (1ULL << g_arm64_caps[i].bit);
+            }
+        }
+        probed = 1;
+    }
+    if (hwcap)  *hwcap  = c1;
+    if (hwcap2) *hwcap2 = c2;
+}
+
+static void gen_cpuinfo(buf *b, int ncpu)
+{
+    char model[256];
+    host_cpu_model(model, sizeof model);
+    uint64_t hc1 = 0, hc2 = 0;
+    ilx_arm64_hwcaps(&hc1, &hc2);
+    uint64_t cntfrq = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
+    double bogomips = cntfrq ? (2.0 * (double)cntfrq / 1000000.0) : 48.0;
+
+    char feat_line[1024];
+    size_t flen = 0;
+    feat_line[0] = 0;
+    for (size_t i = 0; i < sizeof g_arm64_caps / sizeof g_arm64_caps[0]; i++) {
+        uint64_t mask = (g_arm64_caps[i].which == 1) ? hc1 : hc2;
+        if (mask & (1ULL << g_arm64_caps[i].bit)) {
+            int n = snprintf(feat_line + flen, sizeof feat_line - flen,
+                             "%s%s", flen ? " " : "", g_arm64_caps[i].name);
+            if (n > 0 && flen + (size_t)n < sizeof feat_line) flen += (size_t)n;
+        }
+    }
+
+    for (int i = 0; i < ncpu; i++) {
+        bprintf(b, "processor\t: %d\n", i);
+        bprintf(b, "BogoMIPS\t: %.2f\n", bogomips);
+        bprintf(b, "Features\t: %s\n", feat_line);
+        bprintf(b, "CPU implementer\t: 0x61\n");
+        bprintf(b, "CPU architecture: 8\n");
+        bprintf(b, "CPU variant\t: 0x0\n");
+        bprintf(b, "CPU part\t: 0x000\n");
+        bprintf(b, "CPU revision\t: 0\n\n");
+    }
+    bprintf(b, "Hardware\t: %s\n", model);
+}
+#else
 static void gen_cpuinfo(buf *b, int ncpu)
 {
     char model[256], vendor[64], features[1024] = "", extfeatures[1024] = "";
@@ -579,6 +696,7 @@ static void gen_cpuinfo(buf *b, int ncpu)
         bprintf(b, "\n");
     }
 }
+#endif
 
 static void gen_uptime(buf *b)
 {

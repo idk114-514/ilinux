@@ -23,7 +23,7 @@
 
 int ilx_verbose = 0;
 
-#define PAGE 4096
+#define PAGE ILX_PAGE_SIZE
 #define ALIGN_DOWN(x) ((x) & ~(uint64_t)(PAGE - 1))
 #define ALIGN_UP(x)   (((x) + PAGE - 1) & ~(uint64_t)(PAGE - 1))
 
@@ -219,6 +219,7 @@ void ilx_reserve_guest_span(const char *path)
      * and it makes every fixed mapping in the range safe -- the guest's own
      * MAP_FIXED simply replaces our PROT_NONE.
      */
+#ifndef __aarch64__
     {
         uint64_t lo2 = 0x400000, hi2 = 0x10000000;   /* every non-PIE image lives here */
         if (hi2 > start || lo2 < end) {              /* only the part not already done */
@@ -227,6 +228,7 @@ void ilx_reserve_guest_span(const char *path)
             if (rw2) drain_heap_inside(lo2, hi2);
         }
     }
+#endif
 }
 
 /*
@@ -338,6 +340,29 @@ static void *read_file(const char *path, size_t *size_out)
 static void rewrite_code(unsigned char *code, size_t len, uint64_t vaddr, ilx_image *img)
 {
     (void)vaddr;
+#ifdef __aarch64__
+    for (size_t at = 0; at + 4 <= len; at += 4) {
+        uint32_t w;
+        memcpy(&w, code + at, 4);
+        if (w == 0xd4000001u) {
+            /* svc #0 -> brk #0x11 */
+            uint32_t patched = 0xd4200220u;
+            memcpy(code + at, &patched, 4);
+            img->patches++;
+        } else if ((w & 0xffffffe0u) == 0xd53bd040u) {
+            /* mrs xRt, tpidr_el0 -> mrs xRt, tpidrro_el0 */
+            uint32_t patched = w | 0x20u;
+            memcpy(code + at, &patched, 4);
+            img->prefixes++;
+        } else if ((w & 0xffffffe0u) == 0xd51bd040u) {
+            /* msr tpidr_el0, xRt -> brk #(0x40 + Rt) */
+            uint32_t rt = w & 0x1fu;
+            uint32_t patched = 0xd4200800u | (rt << 5);
+            memcpy(code + at, &patched, 4);
+            img->prefixes++;
+        }
+    }
+#else
     size_t at = 0;
     while (at < len) {
         unsigned l = 0;
@@ -356,29 +381,7 @@ static void rewrite_code(unsigned char *code, size_t len, uint64_t vaddr, ilx_im
         }
         at += l;
     }
-
-    /*
-     * NOTE: there used to be a byte-scan pass here for %fs:0x28 accesses the
-     * disassembler had missed.  It is gone.
-     *
-     * It was added for jq, which crashed on `mov %fs:0x28,%rax` left behind
-     * where the disassembler resynchronised -- but a later measurement showed it
-     * never actually fired: the disassembler catches those accesses, and the
-     * `guard fixup(s)` count it printed was zero on every image (the run that
-     * "proved" the scan worked was really jq being fixed by the missing-`%fs`
-     * prefix handling above, not by the scan).
-     *
-     * What it did do was rewrite bytes that are not code.  It ran over whole
-     * executable segments, and a segment's file range can include the ELF header
-     * and the program header table -- both of which are just bytes, and both of
-     * which the loader itself reads.  Flipping 0x64 to 0x65 inside the header is
-     * invisible at the time and catastrophic ten lines later, which is exactly
-     * the shape of the python3.13 failure.  A scan that cannot help and can
-     * corrupt the file it is reading is not worth keeping.
-     *
-     * The disassembler's result is trusted instead, and the *patched files* are
-     * what `--patch` reports.
-     */
+#endif
 }
 
 /* Load one ELF image.  forced_bias != 0 pins it (used for ld-linux); otherwise
@@ -434,7 +437,6 @@ static void remember_rewritten(const char *path)
  * before it was needed.  libcapstone is not linked at all now; the list is
  * streamed anyway.)
  */
-static char g_patched_path[2048];
 
 static int patched_list_path(char *out, size_t n)
 {
@@ -481,7 +483,7 @@ static int load_one(const char *path, uint64_t forced_bias, ilx_image *img)
     if (memcmp(eh->e_ident, "\177ELF", 4) != 0) die("%s: not an ELF file", path);
     if (eh->e_ident[EI_CLASS] != ELFCLASS64) die("%s: not a 64-bit ELF", path);
     if (eh->e_ident[EI_DATA] != ELFDATA2LSB) die("%s: not little-endian", path);
-    if (eh->e_machine != EM_X86_64) die("%s: not x86_64 (e_machine=%u)", path, eh->e_machine);
+    if (eh->e_machine != ILX_ELF_MACHINE) die("%s: unsupported ELF architecture (e_machine=%u, want %u)", path, eh->e_machine, ILX_ELF_MACHINE);
     if (eh->e_type != ET_EXEC && eh->e_type != ET_DYN)
         die("%s: unsupported ELF type %u", path, eh->e_type);
 
@@ -622,8 +624,15 @@ static int load_one(const char *path, uint64_t forced_bias, ilx_image *img)
         }
     }
     void *want = (void *)(uintptr_t)span_start;
+#ifdef __aarch64__
+    /* Apple Silicon enforces W^X: map RW first, copy segments, then mprotect
+       PF_X segments to RX and flush the instruction cache. */
+    void *got = mmap(want, span_end - span_start, PROT_READ | PROT_WRITE,
+                     MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+#else
     void *got = mmap(want, span_end - span_start, PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+#endif
     if (got == MAP_FAILED)
         die("cannot map guest image at 0x%llx (%zu bytes): %s",
             (unsigned long long)span_start, (size_t)(span_end - span_start), strerror(errno));
@@ -653,6 +662,21 @@ static int load_one(const char *path, uint64_t forced_bias, ilx_image *img)
                    p->p_flags & PF_R ? 'r' : '-', p->p_flags & PF_W ? 'w' : '-',
                    p->p_flags & PF_X ? 'x' : '-', (unsigned long long)p->p_filesz);
     }
+
+#ifdef __aarch64__
+    /* Apply per-segment W^X permissions and flush icache for executable segments. */
+    for (int i = 0; i < eh->e_phnum; i++) {
+        Elf64_Phdr *p = &ph[i];
+        if (p->p_type != PT_LOAD || !p->p_memsz) continue;
+        if (!(p->p_flags & PF_X)) continue;
+        uint64_t s0 = ALIGN_DOWN(bias + p->p_vaddr);
+        uint64_t s1 = ALIGN_UP(bias + p->p_vaddr + p->p_memsz);
+        if (mprotect((void *)(uintptr_t)s0, (size_t)(s1 - s0), PROT_READ | PROT_EXEC) != 0)
+            die("cannot mprotect RX 0x%llx..0x%llx: %s",
+                (unsigned long long)s0, (unsigned long long)s1, strerror(errno));
+        __builtin___clear_cache((char *)(uintptr_t)s0, (char *)(uintptr_t)s1);
+    }
+#endif
 
     /* Tell /proc/self/maps what the guest will see.  The syscall layer reports
        everything the guest maps later; these are the parts that exist before it
@@ -905,7 +929,7 @@ long ilx_patch_mapped(int fd, uint64_t file_off, uint64_t vaddr, uint64_t len, i
     if (pread(fd, &eh, sizeof eh, 0) != (ssize_t)sizeof eh) return 0;
     if (memcmp(eh.e_ident, "\177ELF", 4) != 0 ||
         eh.e_ident[EI_CLASS] != ELFCLASS64 || eh.e_ident[EI_DATA] != ELFDATA2LSB ||
-        eh.e_machine != EM_X86_64 ||
+        eh.e_machine != ILX_ELF_MACHINE ||
         (eh.e_type != ET_EXEC && eh.e_type != ET_DYN) ||
         eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 || eh.e_phnum > 128)
         return 0;
@@ -942,13 +966,14 @@ long ilx_patch_mapped(int fd, uint64_t file_off, uint64_t vaddr, uint64_t len, i
         for (size_t k = 0; k < n; k++) if (seg[at + k] != was[at + k]) { changed = 1; break; }
         if (changed) {
             unsigned char *dst = (unsigned char *)(uintptr_t)(vaddr + (lo - file_off));
-            uintptr_t a = (uintptr_t)dst & ~(uintptr_t)0xfff;
-            uintptr_t b = ((uintptr_t)dst + n + 0xfff) & ~(uintptr_t)0xfff;
-            /* the text is not writable, and the guest's own protection has to be
-               back in place before it runs any of it */
-            ilx_raw3(ILX_CLASS_UNIX | 74 /* mprotect */, (long)a, (long)(b - a), 3 /* RWX */);
+            uintptr_t a = (uintptr_t)dst & ~(uintptr_t)ILX_PAGE_MASK;
+            uintptr_t b = ((uintptr_t)dst + n + (uintptr_t)ILX_PAGE_MASK) & ~(uintptr_t)ILX_PAGE_MASK;
+            ilx_raw3(ILX_CLASS_UNIX | 74 /* mprotect */, (long)a, (long)(b - a), 3 /* RW */);
             memcpy(dst, seg + at, n);
             ilx_raw3(ILX_CLASS_UNIX | 74, (long)a, (long)(b - a), (long)prot);
+#ifdef __aarch64__
+            __builtin___clear_cache((char *)a, (char *)b);
+#endif
             done += tmp.patches + tmp.prefixes;
         }
         free(seg);
@@ -972,7 +997,7 @@ int ilx_patch_file(const char *path)
         free(recs); munmap(file, size); return -1;
     }
     Elf64_Ehdr *eh = (Elf64_Ehdr *)file;
-    if (eh->e_machine != EM_X86_64) { free(recs); munmap(file, size); return -1; }
+    if (eh->e_machine != ILX_ELF_MACHINE) { free(recs); munmap(file, size); return -1; }
 
     Elf64_Phdr *ph = (Elf64_Phdr *)(file + eh->e_phoff);
     ilx_image tmp;
@@ -1034,6 +1059,7 @@ int ilx_patch_file(const char *path)
 #define AT_CLKTCK 17
 #define AT_SECURE 23
 #define AT_RANDOM 25
+#define AT_HWCAP2 26
 #define AT_HWCAP  16
 #define AT_PLATFORM 15
 #define AT_EXECFN 31
@@ -1059,7 +1085,11 @@ void ilx_build_stack(ilx_image *img, int argc, char **argv, char **envp,
      * it -- and the argv/environ strings gcc reads live on this stack.  Shift
      * the whole mapping down by up to 64 MB, page-aligned.
      */
+#ifdef __aarch64__
+    uint64_t top = ILX_STACK_TOP - ((uint64_t)(arc4random() & 0xfffULL) << 14);
+#else
     uint64_t top = ILX_STACK_TOP - ((uint64_t)(arc4random() & 0x3fffull) << 12);
+#endif
     void *m = mmap((void *)(uintptr_t)(top - ILX_STACK_SIZE), ILX_STACK_SIZE,
                    PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
     if (m == MAP_FAILED) die("cannot map guest stack: %s", strerror(errno));
@@ -1109,7 +1139,11 @@ void ilx_build_stack(ilx_image *img, int argc, char **argv, char **envp,
         size_t n = strlen(argv[i]) + 1;
         sp -= n; memcpy(sp, argv[i], n); argv_ptr[i] = (uint64_t)(uintptr_t)sp;
     }
+#ifdef __aarch64__
+    const char *platform = "aarch64";
+#else
     const char *platform = "x86_64";
+#endif
     sp -= strlen(platform) + 1; memcpy(sp, platform, strlen(platform) + 1);
     uint64_t platform_ptr = (uint64_t)(uintptr_t)sp;
 
@@ -1120,6 +1154,10 @@ void ilx_build_stack(ilx_image *img, int argc, char **argv, char **envp,
 
     /* auxv: two words per entry, AT_NULL terminated */
     uint64_t execfn = argv_ptr ? argv_ptr[0] : 0;    /* argc may be 0 */
+    uint64_t hwcap = 0, hwcap2 = 0;
+#ifdef __aarch64__
+    ilx_arm64_hwcaps(&hwcap, &hwcap2);
+#endif
     struct { uint64_t k, v; } aux[] = {
         { AT_PHDR,          img->phdr },
         { AT_PHENT,         sizeof(Elf64_Phdr) },
@@ -1133,7 +1171,8 @@ void ilx_build_stack(ilx_image *img, int argc, char **argv, char **envp,
         { AT_GID,           getgid() },
         { AT_EGID,          getegid() },
         { AT_CLKTCK,        100 },
-        { AT_HWCAP,         0 },
+        { AT_HWCAP,         hwcap },
+        { AT_HWCAP2,        hwcap2 },
         { AT_SECURE,        0 },
         { AT_RANDOM,        random_ptr },
         { AT_PLATFORM,      platform_ptr },
@@ -1183,10 +1222,24 @@ void ilx_build_stack(ilx_image *img, int argc, char **argv, char **envp,
 
 void ilx_jump(uint64_t entry, uint64_t rsp, uint64_t atexit_fn)
 {
+#ifdef __aarch64__
+    extern void ilx_hostcall_set_main_sp(uint64_t host_sp);
+    uint64_t hsp = 0;
+    __asm__ volatile("mov %0, sp" : "=r"(hsp));
+    ilx_hostcall_set_main_sp((hsp - 256) & ~15ULL);
+    __asm__ volatile(
+        "mov sp, %1\n\t"
+        "mov x29, #0\n\t"
+        "mov x30, #0\n\t"
+        "mov x0, %2\n\t"
+        "br %0\n\t"
+        : : "r"(entry), "r"(rsp), "r"(atexit_fn) : "x0", "x30", "memory");
+#else
     __asm__ volatile(
         "movq %1, %%rsp\n\t"
         "xorl %%ebp, %%ebp\n\t"
         "jmpq *%0\n\t"
         : : "r"(entry), "r"(rsp), "d"(atexit_fn) : "memory");
+#endif
     __builtin_unreachable();
 }

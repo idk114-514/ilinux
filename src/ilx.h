@@ -77,7 +77,16 @@ typedef struct {
 #define ET_EXEC 2
 #define ET_DYN  3
 
-#define EM_X86_64 62
+#define EM_X86_64  62
+#define EM_AARCH64 183
+#ifdef __aarch64__
+#define ILX_ELF_MACHINE EM_AARCH64
+#define ILX_PAGE_SIZE   16384ULL
+#else
+#define ILX_ELF_MACHINE EM_X86_64
+#define ILX_PAGE_SIZE   4096ULL
+#endif
+#define ILX_PAGE_MASK   (ILX_PAGE_SIZE - 1)
 
 #define PT_LOAD       1
 #define PT_DYNAMIC    2
@@ -97,8 +106,15 @@ typedef struct {
  * rdi/rsi/rdx/r10/r8/r9, and the carry flag set on error (rax = errno).
  * The class lives in the high byte: 2 = BSD/unix, 3 = machdep.
  */
-#define ILX_CLASS_UNIX   0x2000000L
+#ifdef __aarch64__
+/* On Darwin arm64, BSD syscall numbers are passed directly in x16 (no class
+   prefix); machdep fast traps use x16 = 0x80000000 with trap nr in x3. */
+#define ILX_CLASS_UNIX    0L
+#define ILX_CLASS_MACHDEP 0x80000000L
+#else
+#define ILX_CLASS_UNIX    0x2000000L
 #define ILX_CLASS_MACHDEP 0x3000000L
+#endif
 
 /* The kernel call itself lives in raw.S (see the comment there for why). */
 extern long ilx_rawcall(long nr, const long args[6]);
@@ -219,7 +235,11 @@ void ilx_reserve_heap_area(void);
    is where Darwin keeps its own heap and our signal alt stack -- see
    ilx_reserve_heap_area() in loader.c.  Nothing of Darwin's lives this high, and
    the range is reserved PROT_NONE before anything of ours is allocated. */
+#ifdef __aarch64__
+#define ILX_BRK_BASE    0x400000000ULL        /* 16 GB (above Mach-O & dyld) */
+#else
 #define ILX_BRK_BASE    0x100000000ULL        /* 4 GB */
+#endif
 #define ILX_BRK_RESERVE (1024ULL << 20)       /* 1 GB, taken as holes only */
 void ilx_build_stack(ilx_image *img, int argc, char **argv, char **envp,
                      uint64_t *sp_out);
@@ -258,6 +278,7 @@ void ilx_thread_init_main(uint64_t rsp, uint64_t guest_tp);
 ilx_thread *ilx_thread_self_by_rsp(uint64_t rsp);
 ilx_thread *ilx_thread_current(uint64_t rsp);
 uint64_t ilx_thread_get_host_tcb(ilx_thread *t);
+uint64_t ilx_thread_get_host_sp(ilx_thread *t);
 uint64_t ilx_thread_get_guest_tp(ilx_thread *t);
 int  ilx_thread_get_tid(ilx_thread *t);
 void ilx_thread_set_in_trap(ilx_thread *t, int v);
@@ -282,6 +303,8 @@ int  ilx_thread_is_main(void);
 int  ilx_thread_owns_tid(int tid);
 void ilx_thread_set_clear_tid(int *p);
 void ilx_thread_set_main_tp(uint64_t tp);
+void ilx_thread_set_tp(ilx_thread *t, uint64_t tp);
+uint64_t ilx_thread_exit_stack(ilx_thread *t);
 int  ilx_thread_tid_at(int i);
 uint64_t ilx_thread_mask_at(int i);         /* ~0 for an unused slot */
 int  ilx_thread_tid_of_self(void);
@@ -466,6 +489,11 @@ long ilx_shmctl(int shmid, int cmd, void *buf);
 /* vdso.c -- synthetic 1-page Linux vDSO (AT_SYSINFO_EHDR) */
 uint64_t ilx_vdso_init(void);
 uint64_t ilx_vdso_addr(void);
+
+#ifdef __aarch64__
+/* proc.c -- dynamic host ARM64 hardware capabilities (sysctlbyname -> Linux HWCAP/HWCAP2) */
+void ilx_arm64_hwcaps(uint64_t *hwcap, uint64_t *hwcap2);
+#endif
 
 /* gs.c -- %gs (Linux TLS) handling */
 uint64_t ilx_gs_base_get(void);             /* read this thread's gs base      */

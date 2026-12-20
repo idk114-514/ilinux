@@ -33,3 +33,6 @@ build/
 /test
 /test.c
 /readme
+
+guest-libs/*.o
+guest-libs/*.so

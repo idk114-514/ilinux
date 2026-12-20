@@ -66,8 +66,12 @@ struct ilx_thread {
        clone wrapper depends on it: it keeps the start routine and its argument
        in r8/r9 across the syscall.  A new Darwin thread starts with its own
        registers, so they are carried across by hand. */
+#ifdef __aarch64__
+    uint64_t  regs[32];         /* x0..x30, cpsr */
+#else
     uint64_t  regs[16];         /* rbx rbp r12 r13 r14 r15 rdi rsi rdx rcx
                                    r8 r9 r10 r11 rflags */
+#endif
     /* Guest exit(2) sends the thread back to thread_main's own frame, so that
        it ends on the Darwin stack pthread_create gave it (see the stub below). */
     jmp_buf   exit_jmp;
@@ -75,6 +79,7 @@ struct ilx_thread {
     int       rt_slot;          /* g_rt_ranges slot for this thread's altstack */
     void     *rt_base;
     size_t    rt_len;
+    uint64_t  host_sp;          /* Darwin pthread stack pointer for hostcalls */
 };
 
 static ilx_thread g_threads[ILX_MAX_THREADS];
@@ -89,7 +94,7 @@ static volatile int g_threads_hi = 1;
 
 static void stack_range_of(uint64_t near, uint64_t *lo, uint64_t *hi)
 {
-    mach_vm_address_t a = near & ~0xfffULL;
+    mach_vm_address_t a = near & ~ILX_PAGE_MASK;
     mach_vm_size_t size = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
@@ -140,6 +145,7 @@ ilx_thread *ilx_thread_self_by_rsp(uint64_t rsp)
 
 ilx_thread *ilx_thread_current(uint64_t rsp) { return ilx_thread_self_by_rsp(rsp); }
 uint64_t ilx_thread_get_host_tcb(ilx_thread *t) { return (t && t->host_tcb) ? t->host_tcb : ilx_gs_host(); }
+uint64_t ilx_thread_get_host_sp(ilx_thread *t)  { return t ? t->host_sp : 0; }
 uint64_t ilx_thread_get_guest_tp(ilx_thread *t) { return t ? t->guest_tp : 0; }
 int      ilx_thread_get_tid(ilx_thread *t)      { return t ? t->tid : 0; }
 void     ilx_thread_set_in_trap(ilx_thread *t, int v)
@@ -329,6 +335,9 @@ static void *thread_main(void *arg)
        thread's global fallback TCB with this worker thread's TCB. */
     t->host_tcb = ilx_gs_base_get();
     t->host_tid = host_thread_id();
+#ifdef __aarch64__
+    { uint64_t hsp = 0; __asm__ volatile("mov %0, sp" : "=r"(hsp)); t->host_sp = (hsp - 256) & ~15ULL; }
+#endif
 
     /* Our model keeps the Darwin mask empty and emulates the guest's mask in
        software (g_mask): every guest signal must reach ilx_sig_async so it can
@@ -462,7 +471,11 @@ void ilx_thread_finish(ilx_thread *t, long status)
 void ilx_thread_exit_stub(long status)
 {
     uint64_t rsp;
+#ifdef __aarch64__
+    __asm__ volatile ("mov %0, sp" : "=r"(rsp));
+#else
     __asm__ volatile ("movq %%rsp, %0" : "=r"(rsp));
+#endif
     ilx_thread *t = ilx_thread_self_by_rsp(rsp);
     ilx_gs_base_set(t ? t->host_tcb : ilx_gs_host());   /* libc is usable again */
     if (t) {
@@ -522,6 +535,18 @@ uint64_t ilx_thread_mask_at(int i)
 void ilx_thread_set_main_tp(uint64_t tp)
 {
     if (tp) g_threads[0].guest_tp = tp;
+}
+
+void ilx_thread_set_tp(ilx_thread *t, uint64_t tp)
+{
+    if (t && tp) t->guest_tp = tp;
+}
+
+uint64_t ilx_thread_exit_stack(ilx_thread *t)
+{
+    if (t && t->rt_base && t->rt_len > 4096)
+        return ((uint64_t)(uintptr_t)t->rt_base + (uint64_t)t->rt_len - 256) & ~15ULL;
+    return 0;
 }
 
 int ilx_thread_tid_of_self(void)

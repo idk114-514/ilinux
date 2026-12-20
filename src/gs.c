@@ -40,17 +40,18 @@ static uint64_t g_host_tcb;     /* this thread's Darwin TCB (gs base) */
  */
 uint64_t ilx_gs_base_get(void)
 {
+#ifdef __aarch64__
+    uint64_t v = 0;
+    __asm__ volatile("mrs %0, tpidrro_el0" : "=r"(v));
+    return v & ~7ULL;
+#else
     struct thread_identifier_info ti;
     mach_msg_type_number_t cnt = THREAD_IDENTIFIER_INFO_COUNT;
-    /* mach_thread_self(), NOT pthread_self(): the latter reads the TCB through
-       %gs, so it returns garbage (and this function then returns 0) exactly when
-       the guest's TLS is installed -- which made two rounds of debugging chase a
-       "gs = 0" that never existed.  mach_thread_self() hands back a send right
-       that has to be released, or the port name space fills up. */
     mach_port_t self = mach_thread_self();
     kern_return_t kr = thread_info(self, THREAD_IDENTIFIER_INFO, (thread_info_t)&ti, &cnt);
     mach_port_deallocate(mach_task_self(), self);
     return kr == KERN_SUCCESS ? (uint64_t)ti.thread_handle : 0;
+#endif
 }
 
 /*
@@ -109,8 +110,16 @@ void ilx_gs_base_set(uint64_t base)
         ilx_gs_note(1, 0, (uint64_t)(uintptr_t)__builtin_return_address(0), 0);
         return;
     }
+#ifdef __aarch64__
+    register uint64_t r0 __asm__("x0") = base;
+    register uint64_t r3 __asm__("x3") = 2; /* thread_set_tsd_base */
+    register uint64_t r16 __asm__("x16") = 0x80000000ULL;
+    __asm__ volatile("svc #0x80" : "+r"(r0) : "r"(r3), "r"(r16) : "memory", "cc");
+    ilx_gs_note(1, base, 0, (int)r0);
+#else
     long r = ilx_raw1(ILX_CLASS_MACHDEP | ILX_MACHDEP_thread_fast_set_cthread_self64, (long)base);
     ilx_gs_note(1, base, 0, (int)r);
+#endif
 }
 
 /*

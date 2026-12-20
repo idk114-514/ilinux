@@ -192,12 +192,14 @@ long ilx_event_pselect6(int nfds, uint64_t *r, uint64_t *w, uint64_t *e,
             ilx_mem_read((uint64_t)(uintptr_t)sigmask + 8, &ss_len) != 0)
             return -ILX_EFAULT;
         if (ss_len != 8) return -ILX_EINVAL;
-        if (ilx_mem_read(ss, &m) != 0) return -ILX_EFAULT;
-        for (int i = 1; i <= 31; i++)
-            if (m & (1ULL << (i - 1))) {
-                int d = ilx_sig_lx_to_darwin(i);
-                if (d > 0 && d < 32) dwmask |= 1U << (d - 1);
-            }
+        if (ss) {
+            if (ilx_mem_read(ss, &m) != 0) return -ILX_EFAULT;
+            for (int i = 1; i <= 31; i++)
+                if (m & (1ULL << (i - 1))) {
+                    int d = ilx_sig_lx_to_darwin(i);
+                    if (d > 0 && d < 32) dwmask |= 1U << (d - 1);
+                }
+        }
     }
     dw_timeval dwtv;
     dw_timeval *p = NULL;

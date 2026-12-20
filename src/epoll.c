@@ -128,8 +128,15 @@ long ilx_epoll_create(int flags)
     return e->handle;
 }
 
-/* Linux struct epoll_event is { uint32 events; uint64 data; } __packed = 12. */
-static uint64_t ev_data(const unsigned char *p) { uint64_t d; memcpy(&d, p + 4, 8); return d; }
+/* Linux struct epoll_event: 12 bytes packed on x86_64, 16 bytes aligned on aarch64. */
+#ifdef __aarch64__
+#define LX_EPOLL_EV_SIZE  16
+#define LX_EPOLL_DATA_OFF 8
+#else
+#define LX_EPOLL_EV_SIZE  12
+#define LX_EPOLL_DATA_OFF 4
+#endif
+static uint64_t ev_data(const unsigned char *p) { uint64_t d; memcpy(&d, p + LX_EPOLL_DATA_OFF, 8); return d; }
 static uint32_t ev_events(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
 static void ep_filter_del(ep_set *e, int fd, int16_t filter)
@@ -357,8 +364,9 @@ long ilx_epoll_wait(int epfd, void *events, int maxevents, int timeout_ms, const
 
         got &= (it->events | LX_EPOLLERR | LX_EPOLLHUP);   /* only what was asked for */
         if (!got) continue;
-        memcpy(out + out_n * 12, &got, 4);
-        memcpy(out + out_n * 12 + 4, &it->data, 8);
+        memset(out + out_n * LX_EPOLL_EV_SIZE, 0, LX_EPOLL_EV_SIZE);
+        memcpy(out + out_n * LX_EPOLL_EV_SIZE, &got, 4);
+        memcpy(out + out_n * LX_EPOLL_EV_SIZE + LX_EPOLL_DATA_OFF, &it->data, 8);
         out_n++;
         if (it->events & LX_EPOLLONESHOT) it->events = 0;
     }

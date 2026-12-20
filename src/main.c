@@ -228,6 +228,7 @@ int main(int argc, char **argv)
        %gs only after every startup Darwin libc call (including pthread_self
        inside ilx_thread_init_main) has finished. */
     ilx_thread_init_main(sp, scratch_tp);
+    { extern void ilx_hostcall_init(void); ilx_hostcall_init(); }
     if (scratch_tp) {
         ilx_guest_tp = scratch_tp;
         ilx_gs_base_set(scratch_tp);

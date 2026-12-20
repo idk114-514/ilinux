@@ -16,6 +16,7 @@
  * on the way out, so this is the form we must produce).
  */
 #include "ilx.h"
+#include "hostcall.h"
 
 #include <termios.h>
 #include <sys/ioctl.h>
@@ -156,7 +157,7 @@ static const uint32_t bm_lflag[][2] = {
 static const signed char cc_map[19] = {
     8, 9, 3, 5, 0, 17, 16, -1, 12, 13, 10, 1, 6, 15, 4, 14, 2, -1, -1
 };
-static const char *const cc_names[19] = {
+static const char *const cc_names[19] __attribute__((unused)) = {
     "VINTR", "VQUIT", "VERASE", "VKILL", "VEOF", "VTIME", "VMIN", "?", "VSTART", "VSTOP", "VSUSP", "VEOL", "VREPRINT", "VDISCARD", "VWERASE", "VLNEXT", "VEOL2", "?", "?"
 };
 
@@ -429,6 +430,10 @@ long ilx_tty_ioctl(int fd, uint64_t req, uint64_t arg)
         return ioctl(fd, TIOCSTI, &c) != 0 ? -(long)errno : 0;
     }
     default:
+#ifdef ILX_MOD_USB
+        return ilx_usb_tty_ioctl(fd, req, arg);
+#else
         return -38;              /* ENOSYS: not ours */
+#endif
     }
 }

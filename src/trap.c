@@ -12,6 +12,7 @@
  * live off the TCB in %gs).  Only raw syscalls through ilx_raw() are safe.
  */
 #include "ilx.h"
+#include "hostcall.h"
 
 #include <signal.h>
 #include <pthread.h>
@@ -77,7 +78,294 @@ void ilx_rt_dec(long v)
 }
 
 /* ------------------------------------------------------- Linux syscalls */
+#ifdef __aarch64__
+#define ILX_UC_SP(uc) ((uc) ? (uc)->uc_mcontext->__ss.__sp : 0)
+/* Linux aarch64 syscall numbers (include/uapi/asm-generic/unistd.h). */
+#define LX_setxattr          5
+#define LX_lsetxattr         6
+#define LX_fsetxattr         7
+#define LX_getxattr          8
+#define LX_lgetxattr         9
+#define LX_fgetxattr        10
+#define LX_listxattr        11
+#define LX_llistxattr       12
+#define LX_flistxattr       13
+#define LX_removexattr      14
+#define LX_lremovexattr     15
+#define LX_fremovexattr     16
+#define LX_getcwd           17
+#define LX_eventfd2         19
+#define LX_epoll_create1    20
+#define LX_epoll_ctl        21
+#define LX_epoll_pwait      22
+#define LX_dup              23
+#define LX_dup3             24
+#define LX_fcntl            25
+#define LX_inotify_init1    26
+#define LX_inotify_add_watch 27
+#define LX_inotify_rm_watch 28
+#define LX_ioctl            29
+#define LX_ioprio_set       30
+#define LX_ioprio_get       31
+#define LX_flock            32
+#define LX_mknodat          33
+#define LX_mkdirat          34
+#define LX_unlinkat         35
+#define LX_symlinkat        36
+#define LX_linkat           37
+#define LX_renameat         38
+#define LX_umount2          39
+#define LX_mount            40
+#define LX_statfs           43
+#define LX_fstatfs          44
+#define LX_truncate         45
+#define LX_ftruncate        46
+#define LX_fallocate        47
+#define LX_faccessat        48
+#define LX_chdir            49
+#define LX_fchdir           50
+#define LX_chroot           51
+#define LX_fchmod           52
+#define LX_fchmodat         53
+#define LX_fchownat         54
+#define LX_fchown           55
+#define LX_openat           56
+#define LX_close            57
+#define LX_pipe2            59
+#define LX_getdents64       61
+#define LX_lseek            62
+#define LX_read             63
+#define LX_write            64
+#define LX_readv            65
+#define LX_writev           66
+#define LX_pread64          67
+#define LX_pwrite64         68
+#define LX_preadv           69
+#define LX_pwritev          70
+#define LX_sendfile         71
+#define LX_pselect6         72
+#define LX_ppoll            73
+#define LX_signalfd4        74
+#define LX_splice           76
+#define LX_tee              77
+#define LX_readlinkat       78
+#define LX_newfstatat       79
+#define LX_fstat            80
+#define LX_sync             81
+#define LX_fsync            82
+#define LX_fdatasync        83
+#define LX_sync_file_range  84
+#define LX_timerfd_create   85
+#define LX_timerfd_settime  86
+#define LX_timerfd_gettime  87
+#define LX_utimensat        88
+#define LX_capget           90
+#define LX_capset           91
+#define LX_personality      92
+#define LX_exit             93
+#define LX_exit_group       94
+#define LX_waitid           95
+#define LX_set_tid_address  96
+#define LX_futex            98
+#define LX_set_robust_list  99
+#define LX_get_robust_list 100
+#define LX_nanosleep       101
+#define LX_getitimer       102
+#define LX_setitimer       103
+#define LX_timer_create    107
+#define LX_timer_gettime   108
+#define LX_timer_getoverrun 109
+#define LX_timer_settime   110
+#define LX_timer_delete    111
+#define LX_clock_settime   112
+#define LX_clock_gettime   113
+#define LX_clock_getres    114
+#define LX_clock_nanosleep 115
+#define LX_syslog          116
+#define LX_ptrace          117
+#define LX_sched_setparam  118
+#define LX_sched_setscheduler 119
+#define LX_sched_getscheduler 120
+#define LX_sched_getparam  121
+#define LX_sched_setaffinity 122
+#define LX_sched_getaffinity 123
+#define LX_sched_yield     124
+#define LX_sched_get_priority_max 125
+#define LX_sched_get_priority_min 126
+#define LX_sched_rr_get_interval  127
+#define LX_kill            129
+#define LX_tkill           130
+#define LX_tgkill          131
+#define LX_sigaltstack     132
+#define LX_rt_sigsuspend   133
+#define LX_rt_sigaction    134
+#define LX_rt_sigprocmask  135
+#define LX_rt_sigpending   136
+#define LX_rt_sigtimedwait 137
+#define LX_rt_sigqueueinfo 138
+#define LX_rt_sigreturn    139
+#define LX_setpriority     140
+#define LX_getpriority     141
+#define LX_reboot          142
+#define LX_setregid        143
+#define LX_setgid          144
+#define LX_setreuid        145
+#define LX_setuid          146
+#define LX_setresuid       147
+#define LX_getresuid       148
+#define LX_setresgid       149
+#define LX_getresgid       150
+#define LX_setfsuid        151
+#define LX_setfsgid        152
+#define LX_times           153
+#define LX_setpgid         154
+#define LX_getpgid         155
+#define LX_getsid          156
+#define LX_setsid          157
+#define LX_getgroups       158
+#define LX_setgroups       159
+#define LX_uname           160
+#define LX_sethostname     161
+#define LX_setdomainname   162
+#define LX_getrlimit       163
+#define LX_setrlimit       164
+#define LX_getrusage       165
+#define LX_umask           166
+#define LX_prctl           167
+#define LX_getcpu          168
+#define LX_gettimeofday    169
+#define LX_settimeofday    170
+#define LX_getpid          172
+#define LX_getppid         173
+#define LX_getuid          174
+#define LX_geteuid         175
+#define LX_getgid          176
+#define LX_getegid         177
+#define LX_gettid          178
+#define LX_sysinfo         179
+#define LX_shmget          194
+#define LX_shmctl          195
+#define LX_shmat           196
+#define LX_shmdt           197
+#define LX_socket          198
+#define LX_socketpair      199
+#define LX_bind            200
+#define LX_listen          201
+#define LX_accept          202
+#define LX_connect         203
+#define LX_getsockname     204
+#define LX_getpeername     205
+#define LX_sendto          206
+#define LX_recvfrom        207
+#define LX_setsockopt      208
+#define LX_getsockopt      209
+#define LX_shutdown        210
+#define LX_sendmsg         211
+#define LX_recvmsg         212
+#define LX_readahead       213
+#define LX_brk             214
+#define LX_munmap          215
+#define LX_mremap          216
+#define LX_clone           220
+#define LX_execve          221
+#define LX_mmap            222
+#define LX_fadvise64       223
+#define LX_mprotect        226
+#define LX_msync           227
+#define LX_mlock           228
+#define LX_munlock         229
+#define LX_mlockall        230
+#define LX_munlockall      231
+#define LX_mincore         232
+#define LX_madvise         233
+#define LX_rt_tgsigqueueinfo 240
+#define LX_accept4         242
+#define LX_recvmmsg        243
+#define LX_wait4           260
+#define LX_prlimit64       261
+#define LX_syncfs          267
+#define LX_sendmmsg        269
+#define LX_process_vm_readv  270
+#define LX_process_vm_writev 271
+#define LX_sched_setattr     274
+#define LX_sched_getattr     275
+#define LX_renameat2       276
+#define LX_seccomp         277
+#define LX_getrandom       278
+#define LX_memfd_create    279
+#define LX_bpf             280
+#define LX_execveat        281
+#define LX_membarrier      283
+#define LX_mlock2          284
+#define LX_copy_file_range 285
+#define LX_preadv2         286
+#define LX_pwritev2        287
+#define LX_pkey_mprotect   288
+#define LX_pkey_alloc      289
+#define LX_pkey_free       290
+#define LX_statx           291
+#define LX_rseq            293
+#define LX_pidfd_send_signal 424
+#define LX_io_uring_setup    425
+#define LX_io_uring_enter    426
+#define LX_io_uring_register 427
+#define LX_open_tree         428
+#define LX_move_mount        429
+#define LX_fsopen            430
+#define LX_fsconfig          431
+#define LX_fsmount           432
+#define LX_fspick            433
+#define LX_pidfd_open      434
+#define LX_clone3          435
+#define LX_close_range     436
+#define LX_openat2         437
+#define LX_faccessat2      439
+#define LX_epoll_pwait2    441
+#define LX_landlock_create_ruleset 444
+#define LX_futex_waitv     449
+#define LX_cachestat       451
+#define LX_fchmodat2       452
 
+/* Legacy x86_64-only syscalls absent on aarch64: unique negative sentinels so
+   switch(nr) compiles cleanly across both architectures. */
+#define LX_open         (-1001)
+#define LX_stat         (-1002)
+#define LX_lstat        (-1003)
+#define LX_poll         (-1004)
+#define LX_access       (-1005)
+#define LX_pipe         (-1006)
+#define LX_select       (-1007)
+#define LX_dup2         (-1008)
+#define LX_pause        (-1009)
+#define LX_alarm        (-1010)
+#define LX_fork         (-1011)
+#define LX_vfork        (-1012)
+#define LX_getdents     (-1013)
+#define LX_rename       (-1014)
+#define LX_mkdir        (-1015)
+#define LX_rmdir        (-1016)
+#define LX_creat        (-1017)
+#define LX_link         (-1018)
+#define LX_unlink       (-1019)
+#define LX_symlink      (-1020)
+#define LX_readlink     (-1021)
+#define LX_chmod        (-1022)
+#define LX_chown        (-1023)
+#define LX_lchown       (-1024)
+#define LX_getpgrp      (-1025)
+#define LX_utime        (-1026)
+#define LX_mknod        (-1027)
+#define LX_arch_prctl   (-1028)
+#define LX_time         (-1029)
+#define LX_epoll_create (-1030)
+#define LX_epoll_wait   (-1031)
+#define LX_utimes       (-1032)
+#define LX_inotify_init (-1033)
+#define LX_futimesat    (-1034)
+#define LX_signalfd     (-1035)
+#define LX_eventfd      (-1036)
+#else
+#define ILX_UC_SP(uc) ((uc) ? (uc)->uc_mcontext->__ss.__rsp : 0)
 #define LX_read          0
 #define LX_write         1
 #define LX_open          2
@@ -171,13 +459,6 @@ void ilx_rt_dec(long v)
 #define LX_geteuid     107
 #define LX_getegid     108
 #define LX_arch_prctl  158
-#define LX_getcwd       79
-#define LX_stat          4
-#define LX_fstat         5
-#define LX_lstat         6
-#define LX_readlink     89
-#define LX_statfs      137
-#define LX_readlinkat  267
 #define LX_gettid      186
 #define LX_futex       202
 #define LX_set_tid_address 218
@@ -215,8 +496,6 @@ void ilx_rt_dec(long v)
 #define LX_time        201
 #define LX_sched_yield   24
 #define LX_mincore       27
-#define LX_nanosleep     35
-#define LX_pause         34
 #define LX_umask         95
 #define LX_gettimeofday  96
 #define LX_truncate      76
@@ -287,12 +566,14 @@ void ilx_rt_dec(long v)
 #define LX_rt_sigqueueinfo   129
 #define LX_splice      275
 #define LX_tee         276
+#define LX_sync_file_range 277
 #define LX_preadv      295
 #define LX_pwritev     296
 #define LX_rt_tgsigqueueinfo 297
 #define LX_syncfs      306
 #define LX_process_vm_readv  310
 #define LX_process_vm_writev 311
+#define LX_renameat2   316
 #define LX_seccomp     317
 #define LX_bpf         321
 #define LX_execveat    322
@@ -312,6 +593,60 @@ void ilx_rt_dec(long v)
 #define LX_epoll_pwait2 441
 #define LX_landlock_create_ruleset 444
 #define LX_futex_waitv 449
+#define LX_pidfd_send_signal 424
+#define LX_open_tree   428
+#define LX_move_mount  429
+#define LX_fsopen      430
+#define LX_fsconfig    431
+#define LX_fsmount     432
+#define LX_fspick      433
+#define LX_cachestat   451
+#define LX_fchmodat2   452
+#define LX_sched_setattr 314
+#define LX_sched_getattr 315
+#define LX_times        100
+#define LX_syslog       103
+#define LX_capget       125
+#define LX_capset       126
+#define LX_utime        132
+#define LX_mknod        133
+#define LX_personality  135
+#define LX_getpriority  140
+#define LX_setpriority  141
+#define LX_sched_setparam 142
+#define LX_sched_getparam 143
+#define LX_sched_setscheduler 144
+#define LX_sched_getscheduler 145
+#define LX_sched_get_priority_max 146
+#define LX_sched_get_priority_min 147
+#define LX_sched_rr_get_interval 148
+#define LX_mlock        149
+#define LX_munlock      150
+#define LX_mlockall     151
+#define LX_munlockall   152
+#define LX_chroot       161
+#define LX_sync         162
+#define LX_settimeofday 164
+#define LX_mount        165
+#define LX_umount2      166
+#define LX_reboot       169
+#define LX_sethostname  170
+#define LX_setdomainname 171
+#define LX_sched_setaffinity 203
+#define LX_clock_settime 227
+#define LX_ioprio_set   251
+#define LX_ioprio_get   252
+#define LX_mknodat      259
+#define LX_get_robust_list 274
+#define LX_getcpu       309
+#define LX_rt_sigtimedwait 128
+#define LX_waitid       247
+#define LX_timer_create 222
+#define LX_timer_settime 223
+#define LX_timer_gettime 224
+#define LX_timer_getoverrun 225
+#define LX_timer_delete 226
+#endif
 
 #define LX_RLIMIT_CPU     0
 #define LX_RLIMIT_FSIZE   1
@@ -361,6 +696,37 @@ static void memfd_seal_closed(int fd)
 {
     for (int i = 0; i < ILX_MAX_MEMFD_SEALS; i++)
         if (g_memfd_seals[i].fd == fd) { g_memfd_seals[i].fd = 0; g_memfd_seals[i].seals = 0; }
+}
+
+/* Lightweight pidfd table (pidfd_open / pidfd_send_signal). */
+#define ILX_MAX_PIDFDS 64
+static struct { int fd; pid_t pid; } g_pidfds[ILX_MAX_PIDFDS];
+
+static int pidfd_register(int fd, pid_t pid)
+{
+    for (int i = 0; i < ILX_MAX_PIDFDS; i++) {
+        if (g_pidfds[i].fd == 0 || g_pidfds[i].fd == fd) {
+            g_pidfds[i].fd = fd;
+            g_pidfds[i].pid = pid;
+            return 0;
+        }
+    }
+    return -1;
+}
+
+static pid_t pidfd_lookup(int fd)
+{
+    if (fd <= 0) return -1;
+    for (int i = 0; i < ILX_MAX_PIDFDS; i++)
+        if (g_pidfds[i].fd == fd) return g_pidfds[i].pid;
+    return -1;
+}
+
+static void pidfd_closed(int fd)
+{
+    if (fd <= 0) return;
+    for (int i = 0; i < ILX_MAX_PIDFDS; i++)
+        if (g_pidfds[i].fd == fd) { g_pidfds[i].fd = 0; g_pidfds[i].pid = 0; }
 }
 
 /*
@@ -429,8 +795,13 @@ uint64_t ilx_mmap_region(uint64_t len)
              * 256 GB window stays far below the guest stack.  Page granularity
              * keeps MAP_FIXED happy.
              */
+#ifdef __aarch64__
+            next = 0x7f4000000000ULL +
+                   ((uint64_t)(arc4random() & 0xffffff) << 14);
+#else
             next = 0x7f4000000000ULL +
                    ((uint64_t)(arc4random() & 0x3ffffff) << 12);
+#endif
         }
     }
 
@@ -457,8 +828,8 @@ uint64_t ilx_mmap_region(uint64_t len)
        address, and the same binary on Linux (where mmap packs page by page)
        never hit it.  Keep the region start aligned, but advance by the
        mapping's own pages. */
-    next += (len + 0xfffULL) & ~0xfffULL;
-    if (next & 0xfffULL) next = (next + 0xfffULL) & ~0xfffULL;
+    next += (len + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
+    if (next & ILX_PAGE_MASK) next = (next + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
     return got;
 }
 
@@ -603,16 +974,17 @@ static void lx_symlink_target(const char *linkhost, const char *target, char *ou
 
 static int str_arg(uint64_t nr)
 {
-    switch (nr) {
-    case 2: case 4: case 6: case 21: case 76: case 80: case 82: case 83:
-    case 84: case 85: case 86: case 87: case 88: case 89: case 90: case 92:
-    case 94: case 133:
+    switch ((long)nr) {
+    case LX_open: case LX_stat: case LX_lstat: case LX_access: case LX_truncate:
+    case LX_chdir: case LX_rename: case LX_mkdir: case LX_rmdir: case LX_creat:
+    case LX_link: case LX_unlink: case LX_symlink: case LX_readlink:
+    case LX_chmod: case LX_chown: case LX_lchown: case LX_mknod: case LX_execve:
         return 0;
-    case 254:                /* inotify_add_watch */
-        return 1;
-    case 257: case 258: case 260: case 262: case 263: case 264: case 265:
-    case 266: case 267: case 268: case 269:
-    case 280: case 261:              /* utimensat / futimesat */
+    case LX_inotify_add_watch:
+    case LX_openat: case LX_mkdirat: case LX_fchownat: case LX_newfstatat:
+    case LX_unlinkat: case LX_renameat: case LX_linkat: case LX_symlinkat:
+    case LX_readlinkat: case LX_fchmodat: case LX_fchmodat2: case LX_faccessat:
+    case LX_utimensat: case LX_futimesat:
         return 1;
     default:
         return -1;
@@ -646,14 +1018,14 @@ static void trace_call(uint64_t nr, const uint64_t *a, long ret)
     tp(") = "); tdec(ret);
     /* symlink/rename carry a second path that the generic printer shows as hex;
        when one of them misbehaves the pair is the whole question. */
-    if ((nr == 82 /*rename*/ || nr == 88 /*symlink*/) && a[1]) {
+    if (((long)nr == LX_rename || (long)nr == LX_symlink) && a[1]) {
         tp(" 2nd="); tp_str(a[1]);
-    } else if (nr == 264 /*renameat*/ && a[3]) {
+    } else if ((long)nr == LX_renameat && a[3]) {
         tp(" 2nd="); tp_str(a[3]);
-    } else if (nr == 266 /*symlinkat*/ && a[2]) {
+    } else if ((long)nr == LX_symlinkat && a[2]) {
         tp(" 2nd="); tp_str(a[2]);
     }
-    if (nr == 7 /*poll*/ && ret > 0 && a[0]) {   /* show what came back ready */
+    if ((long)nr == LX_poll && ret > 0 && a[0]) {   /* show what came back ready */
         const unsigned char *p = (const unsigned char *)(uintptr_t)a[0];
         for (long i = 0; i < (long)a[1] && i < 4; i++) {
             tp("  {fd="); tdec(*(const int *)(const void *)(p + i * 8));
@@ -666,200 +1038,7 @@ static void trace_call(uint64_t nr, const uint64_t *a, long ret)
     tflush();
 }
 
-/* ------------------------------------------------------- Linux syscalls */
-
-#define LX_read          0
-#define LX_write         1
-#define LX_open          2
-#define LX_close         3
-#define LX_lseek         8
-#define LX_mmap          9
-#define LX_mremap       25
-#define LX_msync        26
-#define LX_mprotect     10
-#define LX_munmap       11
-#define LX_brk          12
-#define LX_rt_sigaction 13
-#define LX_rt_sigprocmask 14
-#define LX_ioctl        16
-#define LX_writev       20
-#define LX_readv        19
-#define LX_pread64      17
-#define LX_pwrite64     18
-#define LX_access       21
-#define LX_madvise      28
-#define LX_sched_getaffinity 204
-#define LX_nanosleep    35
-#define LX_pause        34
-#define LX_getpid       39
-#define LX_uname        63
-#define LX_fcntl        72
-#define LX_getcwd       79
-#define LX_stat          4
-#define LX_fstat         5
-#define LX_lstat         6
-#define LX_readlink     89
-#define LX_statfs      137
-#define LX_readlinkat  267
-#define LX_exit         60
-#define LX_getuid      102
-#define LX_getgid      104
-#define LX_geteuid     107
-#define LX_getegid     108
-#define LX_arch_prctl  158
-#define LX_getcwd       79
-#define LX_stat          4
-#define LX_fstat         5
-#define LX_lstat         6
-#define LX_readlink     89
-#define LX_statfs      137
-#define LX_readlinkat  267
-#define LX_gettid      186
-#define LX_futex       202
-#define LX_set_tid_address 218
-#define LX_exit_group  231
-#define LX_openat      257
-#define LX_newfstatat  262
-#define LX_set_robust_list 273
-#define LX_prlimit64   302
-#define LX_getrandom   318
-#define LX_memfd_create 319
-#define LX_inotify_init     253
-#define LX_inotify_add_watch 254
-#define LX_inotify_rm_watch 255
-#define LX_inotify_init1    294
-#define LX_dup          32
-#define LX_dup2         33
-#define LX_dup3        292
-#define LX_pipe         22
-#define LX_pipe2       293
-#define LX_clone        56
-#define LX_clone3     435
-#define LX_fork         57
-#define LX_vfork        58
-#define LX_execve       59
-#define LX_ptrace      101
-#define LX_wait4        61
-#define LX_getppid     110
-#define LX_getpgrp     111
-#define LX_getpgid     121
-#define LX_setpgid     109
-#define LX_setuid      105
-#define LX_setgroups   116
-#define LX_setgid      106
-#define LX_time        201
-#define LX_sched_yield   24
-#define LX_mincore       27
-#define LX_nanosleep     35
-#define LX_pause         34
-#define LX_umask         95
-#define LX_gettimeofday  96
-#define LX_truncate      76
-#define LX_ftruncate     77
-#define LX_fallocate    285
-#define LX_rename        82
-#define LX_creat         85
-#define LX_kill          62
-#define LX_tgkill       234
-#define LX_tkill        200
-#define LX_sigaltstack  131
-#define LX_getrusage     98
-#define LX_getrlimit     97
-#define LX_setrlimit    160
-#define LX_setsid       112
-#define LX_getgroups    115
-#define LX_fchdir        81
-#define LX_chdir         80
-#define LX_faccessat    269
-#define LX_faccessat2   439
-#define LX_fstatfs      138
-#define LX_mkdir         83
-#define LX_rmdir         84
-#define LX_link          86
-#define LX_unlink        87
-#define LX_symlink       88
-#define LX_chmod         90
-#define LX_fchmod        91
-#define LX_chown         92
-#define LX_fchown        93
-#define LX_lchown        94
-#define LX_fsync         74
-#define LX_fdatasync     75
-#define LX_utimes       235
-#define LX_futimesat    261
-#define LX_mkdirat      258
-#define LX_unlinkat     263
-#define LX_renameat     264
-#define LX_linkat       265
-#define LX_symlinkat    266
-#define LX_fchmodat     268
-#define LX_fchownat     260
-#define LX_utimensat    280
-#define LX_clock_gettime 228
-#define LX_clock_getres 229
-#define LX_clock_nanosleep 230
-#define LX_prctl       157
-#define LX_statx       332
-#define LX_getdents64  217
-#define LX_getdents     78
-#define LX_setxattr     188
-#define LX_lsetxattr    189
-#define LX_fsetxattr    190
-#define LX_getxattr     191
-#define LX_lgetxattr    192
-#define LX_fgetxattr    193
-#define LX_listxattr    194
-#define LX_llistxattr   195
-#define LX_flistxattr   196
-#define LX_removexattr  197
-#define LX_lremovexattr 198
-#define LX_fremovexattr 199
-#define LX_rseq        334
-/* The miscellaneous Linux calls a container still answers.  Several of these
-   used to be ENOSYS, which made busybox mkfifo/mknod, sync, nice, ionice,
-   chroot and gdb's disable-randomization fail. */
-#define LX_times        100
-#define LX_syslog       103
-#define LX_capget       125
-#define LX_capset       126
-#define LX_utime        132
-#define LX_mknod        133
-#define LX_personality  135
-#define LX_getpriority  140
-#define LX_setpriority  141
-#define LX_sched_setparam 142
-#define LX_sched_getparam 143
-#define LX_sched_setscheduler 144
-#define LX_sched_getscheduler 145
-#define LX_sched_get_priority_max 146
-#define LX_sched_get_priority_min 147
-#define LX_sched_rr_get_interval 148
-#define LX_mlock        149
-#define LX_munlock      150
-#define LX_mlockall     151
-#define LX_munlockall   152
-#define LX_chroot       161
-#define LX_sync         162
-#define LX_settimeofday 164
-#define LX_mount        165
-#define LX_umount2      166
-#define LX_reboot       169
-#define LX_sethostname  170
-#define LX_setdomainname 171
-#define LX_sched_setaffinity 203
-#define LX_clock_settime 227
-#define LX_ioprio_set   251
-#define LX_ioprio_get   252
-#define LX_mknodat      259
-#define LX_get_robust_list 274
-#define LX_getcpu       309
-#define LX_rt_sigtimedwait 128
-#define LX_waitid       247
-#define LX_timer_create 222
-#define LX_timer_settime 223
-#define LX_timer_gettime 224
-#define LX_timer_getoverrun 225
-#define LX_timer_delete 226
+/* (duplicate LX_* definitions consolidated at top of file) */
 
 #define LX_RLIMIT_CPU     0
 #define LX_RLIMIT_FSIZE   1
@@ -929,6 +1108,115 @@ static uint64_t sys_brk(uint64_t want)
 
 #define DARWIN_MAP_ANON   0x1000        /* note: 0x1000 on Darwin, 0x20 on Linux */
 
+#ifdef __aarch64__
+#ifndef MAP_JIT
+#define MAP_JIT 0x0800
+#endif
+
+/*
+ * Apple Silicon JIT support (Hybrid MAP_JIT + Soft Demand W^X).
+ *
+ * macOS on arm64 enforces W^X on ordinary mappings, while allowing RWX on
+ * non-fixed anonymous MAP_JIT mappings governed by per-thread hardware APRR
+ * toggles (pthread_jit_write_protect_np).  We use:
+ *   1. Hardware MAP_JIT for non-fixed anonymous RWX mmap (libffi, LuaJIT, etc.)
+ *   2. Soft Demand W^X (RW initially, flipping 16 KB pages between RW and RX
+ *      in ilx_fault on SIGBUS/SIGSEGV) for MAP_FIXED RWX mappings (e.g. V8
+ *      code cages), file-backed RWX, and mprotect(..., PROT_WRITE|PROT_EXEC).
+ */
+#define ILX_JIT_MAX 256
+typedef struct {
+    uint64_t lo;
+    uint64_t hi;
+    uint64_t last_wpg;
+    int      is_map_jit;
+} ilx_jit_region;
+
+static ilx_jit_region g_jit_regions[ILX_JIT_MAX];
+static volatile int g_jit_lock;
+
+static inline void jit_lock(void)
+{
+    while (__atomic_test_and_set(&g_jit_lock, __ATOMIC_ACQUIRE)) { }
+}
+static inline void jit_unlock(void)
+{
+    __atomic_clear(&g_jit_lock, __ATOMIC_RELEASE);
+}
+
+static void jit_region_remove_locked(uint64_t lo, uint64_t hi)
+{
+    for (int i = 0; i < ILX_JIT_MAX; i++) {
+        uint64_t rlo = g_jit_regions[i].lo, rhi = g_jit_regions[i].hi;
+        if (!rhi || hi <= rlo || lo >= rhi) continue;
+        if (lo <= rlo && hi >= rhi) {
+            g_jit_regions[i].lo = 0; g_jit_regions[i].hi = 0;
+        } else if (lo <= rlo) {
+            g_jit_regions[i].lo = hi;
+        } else if (hi >= rhi) {
+            g_jit_regions[i].hi = lo;
+        } else {
+            int mj = g_jit_regions[i].is_map_jit;
+            g_jit_regions[i].hi = lo;
+            for (int j = 0; j < ILX_JIT_MAX; j++) {
+                if (!g_jit_regions[j].hi) {
+                    g_jit_regions[j].lo = hi;
+                    g_jit_regions[j].hi = rhi;
+                    g_jit_regions[j].last_wpg = 0;
+                    g_jit_regions[j].is_map_jit = mj;
+                    break;
+                }
+            }
+        }
+    }
+}
+
+static void jit_region_add(uint64_t lo, uint64_t hi, int is_map_jit)
+{
+    lo &= ~ILX_PAGE_MASK;
+    hi = (hi + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
+    if (hi <= lo) return;
+    jit_lock();
+    jit_region_remove_locked(lo, hi);
+    for (int i = 0; i < ILX_JIT_MAX; i++) {
+        if (!g_jit_regions[i].hi) {
+            g_jit_regions[i].lo = lo;
+            g_jit_regions[i].hi = hi;
+            g_jit_regions[i].last_wpg = lo;
+            g_jit_regions[i].is_map_jit = is_map_jit;
+            break;
+        }
+    }
+    jit_unlock();
+}
+
+static void jit_region_remove(uint64_t lo, uint64_t hi)
+{
+    lo &= ~ILX_PAGE_MASK;
+    hi = (hi + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
+    if (hi <= lo) return;
+    jit_lock();
+    jit_region_remove_locked(lo, hi);
+    jit_unlock();
+}
+
+static int jit_region_find(uint64_t addr, ilx_jit_region *out, int *idx_out)
+{
+    int found = 0;
+    jit_lock();
+    for (int i = 0; i < ILX_JIT_MAX; i++) {
+        if (g_jit_regions[i].hi && addr >= g_jit_regions[i].lo && addr < g_jit_regions[i].hi) {
+            if (out) *out = g_jit_regions[i];
+            if (idx_out) *idx_out = i;
+            found = 1;
+            break;
+        }
+    }
+    jit_unlock();
+    return found;
+}
+#endif
+
 static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint64_t off)
 {
     int dflags = 0;
@@ -937,6 +1225,22 @@ static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, u
     if (flags & LX_MAP_FIXED)   dflags |= MAP_FIXED;
     if (flags & LX_MAP_ANONYMOUS) dflags |= DARWIN_MAP_ANON;
     if (!dflags) dflags = MAP_PRIVATE;
+
+#ifdef __aarch64__
+    int is_rwx = ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC));
+    /* Non-fixed anonymous RWX mmap -> hardware MAP_JIT (APRR). */
+    if (is_rwx && (flags & LX_MAP_ANONYMOUS) && !(flags & LX_MAP_FIXED) && !(flags & LX_MAP_SHARED) && len) {
+        long rj = ilx_raw(ILX_CLASS_UNIX | ILX_SYS_mmap, (long)addr, (long)len,
+                          PROT_READ | PROT_WRITE | PROT_EXEC,
+                          (long)(MAP_PRIVATE | DARWIN_MAP_ANON | MAP_JIT), -1, 0);
+        if (rj > 0) {
+            jit_region_add((uint64_t)rj, (uint64_t)rj + len, 1);
+            pthread_jit_write_protect_np(0);
+            ilx_maps_add((uint64_t)rj, (uint64_t)rj + len, prot, 0, "");
+            return rj;
+        }
+    }
+#endif
 
     /*
      * Where does an address-less mapping go?
@@ -965,19 +1269,17 @@ static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, u
         ilx_rt_puts(", fd="); ilx_rt_dec(fd);
         ilx_rt_puts(")\n");
     }
+#ifdef __aarch64__
+    int need_patch = (fd >= 0 && len && (prot & 4 /* PROT_EXEC */) && !(flags & LX_MAP_SHARED));
+    int map_prot = (need_patch || is_rwx) ? (PROT_READ | PROT_WRITE) : prot;
+    long r = ilx_raw(ILX_CLASS_UNIX | ILX_SYS_mmap, (long)addr, (long)len,
+                     (long)map_prot, (long)dflags, (long)fd, (long)off);
+#else
     long r = ilx_raw(ILX_CLASS_UNIX | ILX_SYS_mmap, (long)addr, (long)len,
                      (long)prot, (long)dflags, (long)fd, (long)off);
+#endif
 
-    /*
-     * This is where a shared library arrives: the guest's own ld.so maps it
-     * through this translation, and nothing in it can have run yet.  Rewriting it
-     * here is what makes the root a pristine Linux userland instead of a tree of
-     * patched binaries.  MAP_SHARED is left alone -- writing into a shared file
-     * mapping would change the file on disk, which is the one thing this is
-     * meant to avoid.
-     */
     if (r > 0 && len) {
-        /* The guest's view of its own address space, for /proc/self/maps. */
         char gp[512];
         if (fd >= 0 && fcntl((int)fd, F_GETPATH, gp) == 0) {
             char gname[512];
@@ -986,9 +1288,19 @@ static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, u
         } else {
             ilx_maps_add((uint64_t)r, (uint64_t)r + len, prot, 0, "");
         }
+#ifdef __aarch64__
+        if (is_rwx) jit_region_add((uint64_t)r, (uint64_t)r + len, 0);
+        else if (flags & LX_MAP_FIXED) jit_region_remove((uint64_t)r, (uint64_t)r + len);
+#endif
     }
     if (r > 0 && fd >= 0 && len && (prot & 4 /* PROT_EXEC */) && !(flags & LX_MAP_SHARED)) {
         long n = ilx_patch_mapped((int)fd, off, (uint64_t)r, len, prot);
+#ifdef __aarch64__
+        if (!is_rwx) {
+            uint64_t alen = (len + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
+            ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_mprotect, r, (long)alen, (long)prot);
+        }
+#endif
         if (n && g_verbose) {
             ilx_rt_puts("[ilx] patched "); ilx_rt_dec(n);
             ilx_rt_puts(" item(s) in a library mapped at "); ilx_rt_hex((uint64_t)r);
@@ -1009,7 +1321,11 @@ static void fill_utsname(struct lx_utsname *u)
     s = "ilinux";           memcpy(u->nodename, s, strlen(s));
     memcpy(u->release, ILX_UTS_RELEASE, strlen(ILX_UTS_RELEASE));
     memcpy(u->version, ILX_UTS_VERSION, strlen(ILX_UTS_VERSION));
+#ifdef __aarch64__
+    s = "aarch64";          memcpy(u->machine, s, strlen(s));
+#else
     s = "x86_64";           memcpy(u->machine, s, strlen(s));
+#endif
     s = "(none)";           memcpy(u->domainname, s, strlen(s));
 }
 
@@ -1335,6 +1651,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
                 ilx_signalfd_closed((int)fd);
                 ilx_inotify_closed((int)fd);
                 memfd_seal_closed((int)fd);
+                pidfd_closed((int)fd);
                 ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, (long)fd);
             }
         }
@@ -1352,6 +1669,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
         ilx_signalfd_closed((int)a[0]);      /* free a signalfd */
         ilx_inotify_closed((int)a[0]);       /* free an inotify instance */
         memfd_seal_closed((int)a[0]);
+        pidfd_closed((int)a[0]);
         return ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, (long)a[0]);
 
     case LX_mmap:
@@ -1374,14 +1692,28 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
         uint64_t old_addr = a[0], old_size = a[1], new_size = a[2];
         long flags = (long)a[3];
         if (!old_addr || !new_size) return -22 /* EINVAL */;
-        uint64_t old_pages = (old_size + 0xfff) & ~0xfffULL;
-        uint64_t new_pages = (new_size + 0xfff) & ~0xfffULL;
+        uint64_t old_pages = (old_size + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
+        uint64_t new_pages = (new_size + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
 
         if (new_pages <= old_pages) {
             if (new_pages < old_pages)
                 ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_munmap,
                          (long)(old_addr + new_pages), (long)(old_pages - new_pages), 0);
             return (long)old_addr;
+        }
+        /* musl's pthread_getattr_np() probes the stack bottom by stepping down
+           with mremap(p, PAGE, 2*PAGE, 0) until it sees EFAULT on an unmapped
+           page.  Verify old_addr is actually mapped before returning ENOMEM. */
+        {
+            mach_vm_address_t ma = old_addr;
+            mach_vm_size_t msz = 0;
+            vm_region_basic_info_data_64_t minfo;
+            mach_msg_type_number_t mcnt = VM_REGION_BASIC_INFO_COUNT_64;
+            mach_port_t mobj = MACH_PORT_NULL;
+            if (mach_vm_region(mach_task_self(), &ma, &msz, VM_REGION_BASIC_INFO_64,
+                               (vm_region_info_t)&minfo, &mcnt, &mobj) != KERN_SUCCESS ||
+                ma > old_addr)
+                return -ILX_EFAULT;
         }
         /* MREMAP_MAYMOVE is 1 and MREMAP_FIXED is 2 (this test used to be 0x2
            -- the FIXED bit -- so every MREMAP_MAYMOVE grow answered ENOMEM,
@@ -1402,7 +1734,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
         return n;
     }
 
-    case 277:   /* sync_file_range(fd, off, nbytes, flags) */
+    case LX_sync_file_range:   /* sync_file_range(fd, off, nbytes, flags) */
         /*
          * A write-back *hint*, by Linux's own documentation ("not necessary to
          * call ... this is not a guarantee"), and Darwin has nothing like it.
@@ -1423,14 +1755,54 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
 
     case LX_munmap:
         ilx_maps_remove(a[0], a[0] + a[1]);
+#ifdef __aarch64__
+        jit_region_remove(a[0], a[0] + a[1]);
+#endif
         return ilx_raw4(ILX_CLASS_UNIX | ILX_SYS_munmap, (long)a[0], (long)a[1], 0, 0);
 
     case LX_pkey_mprotect:
         if ((int)a[3] != 0) return -ILX_EINVAL;
         /* fall through */
-    case LX_mprotect:
+    case LX_mprotect: {
         ilx_maps_protect(a[0], a[0] + a[1], (int)a[2]);
+#ifdef __aarch64__
+        if (a[1] == 0) return 0;
+        int prot = (int)a[2];
+        uint64_t lo = a[0] & ~ILX_PAGE_MASK;
+        uint64_t hi = (a[0] + a[1] + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
+        ilx_jit_region reg;
+        int in_mj = jit_region_find(lo, &reg, NULL) && reg.is_map_jit;
+        if ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC)) {
+            if (in_mj && hi <= reg.hi) return 0;
+            long r = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_mprotect,
+                              (long)lo, (long)(hi - lo), PROT_READ | PROT_WRITE);
+            if (r == 0) jit_region_add(lo, hi, 0);
+            return r;
+        }
+        if (in_mj) {
+            if (prot == PROT_NONE) {
+                long r = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_mprotect,
+                                  (long)a[0], (long)a[1], PROT_NONE);
+                if (r == 0) jit_region_remove(lo, hi);
+                return r;
+            }
+            if (prot & PROT_EXEC) {
+                __builtin___clear_cache((char *)(uintptr_t)lo, (char *)(uintptr_t)hi);
+                pthread_jit_write_protect_np(1);
+            } else if (prot & PROT_WRITE) {
+                pthread_jit_write_protect_np(0);
+            }
+            return 0;
+        }
+        jit_region_remove(lo, hi);
+        long r = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_mprotect, (long)a[0], (long)a[1], (long)prot);
+        if (r == 0 && (prot & PROT_EXEC) && (prot & PROT_READ))
+            __builtin___clear_cache((char *)(uintptr_t)lo, (char *)(uintptr_t)hi);
+        return r;
+#else
         return ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_mprotect, (long)a[0], (long)a[1], (long)a[2]);
+#endif
+    }
 
     case LX_brk:
         return (long)sys_brk(a[0]);
@@ -1607,8 +1979,14 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
         a[0] = ca[0];                                     /* flags            */
         a[1] = stack;
         a[2] = ca[3];                                     /* parent_tid       */
+#ifdef __aarch64__
+        /* Linux aarch64 uses CONFIG_CLONE_BACKWARDS: a[3] = tls, a[4] = child_tid */
+        a[3] = ca[7];                                     /* tls              */
+        a[4] = ca[2];                                     /* child_tid        */
+#else
         a[3] = ca[2];                                     /* child_tid        */
         a[4] = ca[7];                                     /* tls              */
+#endif
         a[5] = 0;
         nr = LX_clone;
     }
@@ -1635,11 +2013,24 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
         uint64_t stack = (nr == LX_clone) ? a[1] : 0;
         uint64_t flags0 = a[0];
         if (stack && (flags0 & 0x00010000 /*CLONE_THREAD*/)) {
-            /* A guest thread: a real Darwin thread that continues at the
-               instruction after this clone (glibc's own wrapper calls the start
-               routine from there), with %gs set to the thread pointer glibc
-               passed in CLONE_SETTLS.  See thread.c. */
-            uint64_t cur_rsp = uc ? uc->uc_mcontext->__ss.__rsp : 0;
+            uint64_t cur_rsp = ILX_UC_SP(uc);
+#ifdef __aarch64__
+            uint64_t regs[32];
+            if (uc) {
+                arm_thread_state64_t *rs = &uc->uc_mcontext->__ss;
+                for (int i = 0; i < 29; i++) regs[i] = rs->__x[i];
+                regs[29] = rs->__fp;
+                regs[30] = rs->__lr;
+                regs[31] = (uint64_t)rs->__cpsr;
+            } else memset(regs, 0, sizeof regs);
+            return ilx_thread_spawn(flags0, stack, ilx_thread_guest_tp(cur_rsp),
+                                    ilx_sig_mask_for_rsp(cur_rsp),
+                                    rip + 4, 0, regs,
+                                    (int *)(uintptr_t)a[4],   /* clear_child_tid */
+                                    (int *)(uintptr_t)a[2],   /* parent_tid      */
+                                    (int *)(uintptr_t)a[4],   /* child_tid       */
+                                    a[3]);                    /* the new TLS     */
+#else
             uint64_t regs[16];
             if (uc) {
                 x86_thread_state64_t *rs = &uc->uc_mcontext->__ss;
@@ -1657,6 +2048,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
                                     (int *)(uintptr_t)a[2],   /* parent_tid      */
                                     (int *)(uintptr_t)a[3],   /* child_tid       */
                                     a[4]);                    /* the new TLS     */
+#endif
         }
         /*
          * Go through libc's fork(), not the raw syscall.  The raw one returns
@@ -1745,11 +2137,19 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
            memory (CLONE_CHILD_SETTID); do the same or THREAD_SELF stays stale. */
         if (child && stack) {
             g_child_stack  = stack;
+#ifdef __aarch64__
+            g_child_resume = rip + 4;
+#else
             g_child_resume = rip + 1;
+#endif
             return ILX_RESTACK_CHILD;      /* the epilogue points the child at it */
         }
         uint64_t flags = (nr == LX_clone) ? a[0] : 0;
+#ifdef __aarch64__
+        if (child && (flags & 0x01000000) && a[4]) *(int *)(uintptr_t)a[4] = (int)now;
+#else
         if (child && (flags & 0x01000000) && a[3]) *(int *)(uintptr_t)a[3] = (int)now;
+#endif
         if (!child && (flags & 0x00100000) && a[2]) *(int *)(uintptr_t)a[2] = (int)pid;
         if (child) return ILX_FORK_CHILD;
         if (vforking) {                       /* the parent: wait the child out */
@@ -2266,7 +2666,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
                          int e2 = ilx_fs_path_nofollow(SP(1), h2, sizeof h2); if (e2) return e2;
                          ilx_fs_case_create(h2, sizeof h2);
                          return rename(h1, h2) ? -(long)errno : 0; }
-    case 316: {   /* renameat2(dirfd1, path1, dirfd2, path2, flags) */
+    case LX_renameat2: {   /* renameat2(dirfd1, path1, dirfd2, path2, flags) */
         int rf = (int)a[4];
         if (rf & 2 /* RENAME_EXCHANGE */) return -ILX_ENOSYS;
         char h1[2048], h2[2048];
@@ -2311,6 +2711,18 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
     case LX_chmod:     { char h[2048]; if (ilx_fs_path(SP(0), h, sizeof h)) return -ILX_ENOENT; return chmod(h, (mode_t)a[1]) ? -(long)errno : 0; }
     case LX_fchmod:    return fchmod((int)a[0], (mode_t)a[1]) ? -(long)errno : 0;
     case LX_fchmodat:  { char h[2048]; if (ilx_fs_path_at((int)a[0], SP(1), h, sizeof h)) return -ILX_ENOENT; return chmod(h, (mode_t)a[2]) ? -(long)errno : 0; }
+    case LX_fchmodat2: {
+        int fl = (int)a[3];
+        if (fl & ~0x1100) return -ILX_EINVAL;
+        if ((fl & 0x1000 /* AT_EMPTY_PATH */) && (!SP(1) || !SP(1)[0]))
+            return fchmod((int)a[0], (mode_t)a[2]) ? -(long)errno : 0;
+        char h[2048];
+        int e = ilx_fs_path_at_ex((int)a[0], SP(1), h, sizeof h, (fl & 0x100) ? 0 : 1);
+        if (e) return e;
+        if (fl & 0x100 /* AT_SYMLINK_NOFOLLOW */)
+            return lchmod(h, (mode_t)a[2]) ? -(long)errno : 0;
+        return chmod(h, (mode_t)a[2]) ? -(long)errno : 0;
+    }
     /*
      * chown() succeeds and does nothing.
      *
@@ -2832,7 +3244,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
     /* ---- signals ---------------------------------------------------------
        The guest's alt stack is its own (sig.c keeps it); Darwin's is used for
        our handlers only, never for the guest's, so the two cannot collide. */
-    case LX_sigaltstack:   return ilx_sig_altstack(a, uc ? uc->uc_mcontext->__ss.__rsp : 0);
+    case LX_sigaltstack:   return ilx_sig_altstack(a, ILX_UC_SP(uc));
     case LX_kill:
         /* A traced process stopping itself with SIGSTOP (raise(SIGSTOP) after
            TRACEME) is the classic tracer handshake.  Darwin would stop the
@@ -3161,7 +3573,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
        the guest, which is what Linux does too. */
     case LX_rt_sigsuspend: {
         if (a[1] != 8) return -ILX_EINVAL;
-        uint64_t my_rsp = uc ? uc->uc_mcontext->__ss.__rsp : 0;
+        uint64_t my_rsp = ILX_UC_SP(uc);
         uint64_t lxmask = *(const uint64_t *)(uintptr_t)a[0];
         uint64_t saved = ilx_sig_blocked_for(my_rsp);
 
@@ -3217,8 +3629,8 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
        arg 3.  Checking the wrong one made every probe fail with EINVAL, which
        left the guest with a NULL handler it later called through (crash at
        rip=0x4a9367, addr=0xd78). */
-    case LX_rt_sigaction:   return ilx_sig_sigaction(a, uc ? uc->uc_mcontext->__ss.__rsp : 0);
-    case LX_rt_sigprocmask: return ilx_sig_procmask(a, uc ? uc->uc_mcontext->__ss.__rsp : 0);
+    case LX_rt_sigaction:   return ilx_sig_sigaction(a, ILX_UC_SP(uc));
+    case LX_rt_sigprocmask: return ilx_sig_procmask(a, ILX_UC_SP(uc));
 
     /* ---- sockets (src/net.c) ---- */
     case LX_socket:     return ilx_net_socket((int)a[0], (int)a[1], (int)a[2]);
@@ -3518,6 +3930,54 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
         return ilx_sig_kill(ka, 1);
     }
 
+    case LX_pidfd_open: {
+        pid_t pid = (pid_t)a[0];
+        unsigned int fl = (unsigned int)a[1];
+        if (pid <= 0 || (fl & ~0x800U /* PIDFD_NONBLOCK */)) return -ILX_EINVAL;
+        if (kill(pid, 0) != 0 && errno == ESRCH) return -3 /* ESRCH */;
+        int ofl = O_RDONLY | O_CLOEXEC | ((fl & 0x800U) ? O_NONBLOCK : 0);
+        int fd = open("/dev/null", ofl);
+        if (fd < 0) return -(long)errno;
+        if (pidfd_register(fd, pid) != 0) { close(fd); return -24 /* EMFILE */; }
+        return fd;
+    }
+
+    case LX_pidfd_send_signal: {
+        if (a[3] != 0) return -ILX_EINVAL;
+        pid_t pid = pidfd_lookup((int)a[0]);
+        if (pid <= 0) return -ILX_EBADF;
+        uint64_t ka[3] = { (uint64_t)pid, a[1], 0 };
+        return ilx_sig_kill(ka, 0);
+    }
+
+    case LX_sched_setattr:
+        if (!a[1] || a[2] != 0) return -ILX_EINVAL;
+        return 0;
+
+    case LX_sched_getattr: {
+        if (!a[1] || a[2] < 48 || a[3] != 0) return -ILX_EINVAL;
+        size_t sz = (size_t)a[2];
+        if (sz > 128) sz = 128;
+        memset((void *)(uintptr_t)a[1], 0, sz);
+        *(uint32_t *)(uintptr_t)a[1] = (uint32_t)(sz < 56 ? sz : 56);
+        return 0;
+    }
+
+    case LX_cachestat: {
+        if (a[3] != 0) return -ILX_EINVAL;
+        if (!a[1] || !a[2]) return -ILX_EFAULT;
+        struct stat st;
+        if (fstat((int)a[0], &st) != 0) return -(long)errno;
+        memset((void *)(uintptr_t)a[2], 0, 40);
+        return 0;
+    }
+
+    case LX_ilx_hostcall: {
+        /* Returns the direct userland hostcall trampoline function pointer. */
+        uint64_t fn = ilx_hostcall_trampoline_addr();
+        return fn ? (long)fn : -ILX_ENOSYS;
+    }
+
     /* Optional Linux-only kernel feature probes: return ENOSYS cleanly
        without polluting stderr (Node.js/libuv, strace, glibc, Rust, Go all
        probe these and have standard fallbacks). */
@@ -3531,7 +3991,12 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
     case LX_io_uring_setup:
     case LX_io_uring_enter:
     case LX_io_uring_register:
-    case LX_pidfd_open:
+    case LX_open_tree:
+    case LX_move_mount:
+    case LX_fsopen:
+    case LX_fsconfig:
+    case LX_fsmount:
+    case LX_fspick:
     case LX_landlock_create_ruleset:
     case LX_futex_waitv:
         return -ILX_ENOSYS;
@@ -3548,6 +4013,390 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
 
 /* --------------------------------------------------------------- trap */
 
+#ifdef __aarch64__
+static void ilx_trap(int sig, siginfo_t *si, void *vctx)
+{
+    (void)sig; (void)si;
+    ucontext_t *uc = (ucontext_t *)vctx;
+    arm_thread_state64_t *r = &uc->uc_mcontext->__ss;
+    uint64_t guest_rsp = r->__sp;
+    uint64_t pc = r->__pc;
+    uint64_t resume = pc + 4;
+
+    ilx_thread *self = ilx_thread_current(guest_rsp);
+    uint32_t insn = *(uint32_t *)(uintptr_t)pc;
+
+    /* Patched `msr tpidr_el0, xRt` -> `brk #(0x40 + Rt)`: set guest TLS in
+       tpidrro_el0 without touching Darwin libc or swapping TCBs. */
+    if ((insn & 0xfffffc1fu) == 0xd4200800u) {
+        unsigned rt = (insn >> 5) & 0x1fu;
+        uint64_t val = 0;
+        if (rt < 29) val = r->__x[rt];
+        else if (rt == 29) val = r->__fp;
+        else if (rt == 30) val = r->__lr;
+        if (val) {
+            ilx_gs_base_set(val);
+            if (self) {
+                ilx_thread_set_tp(self, val);
+                if (self == ilx_thread_main()) ilx_guest_tp = val;
+            } else {
+                ilx_guest_tp = val;
+            }
+        }
+        r->__pc = resume;
+        return;
+    }
+
+    /* Fast path for pure raw / cached syscalls (skip both tpidrro_el0 swaps). */
+    if (!g_trace && insn == 0xd4200220u) {
+        uint64_t nr = r->__x[8];
+        long fast_ret = 0;
+        int handled = 1;
+        switch (nr) {
+        case LX_getpid:  fast_ret = g_my_pid ? g_my_pid : ilx_raw0(ILX_CLASS_UNIX | 20); break;
+        case LX_gettid:  fast_ret = self ? (long)ilx_thread_get_tid(self) : g_my_pid; break;
+        case LX_getuid:  fast_ret = (long)g_fuid;  break;
+        case LX_geteuid: fast_ret = (long)g_feuid; break;
+        case LX_getgid:  fast_ret = (long)g_fgid;  break;
+        case LX_getegid: fast_ret = (long)g_fegid; break;
+        case LX_lseek:
+            fast_ret = ilx_raw3(ILX_CLASS_UNIX | 199, (long)r->__x[0], (long)r->__x[1], (long)r->__x[2]);
+            break;
+        case LX_pread64:
+            if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+            fast_ret = ilx_raw4(ILX_CLASS_UNIX | 153, (long)r->__x[0], (long)r->__x[1], (long)r->__x[2], (long)r->__x[3]);
+            if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            break;
+        case LX_pwrite64:
+            if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+            fast_ret = ilx_raw4(ILX_CLASS_UNIX | 154, (long)r->__x[0], (long)r->__x[1], (long)r->__x[2], (long)r->__x[3]);
+            if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            break;
+        case LX_readv:
+            if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+            fast_ret = ilx_raw3(ILX_CLASS_UNIX | 120, (long)r->__x[0], (long)r->__x[1], (long)r->__x[2]);
+            if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            break;
+        case LX_writev:
+            if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+            fast_ret = ilx_raw3(ILX_CLASS_UNIX | 121, (long)r->__x[0], (long)r->__x[1], (long)r->__x[2]);
+            if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            break;
+        case LX_read: {
+            int fd = (int)r->__x[0];
+            if (ilx_eventfd_is(fd) || ilx_timerfd_is(fd) || ilx_signalfd_is(fd) || ilx_inotify_is(fd)) {
+                handled = 0;
+            } else {
+                if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+                fast_ret = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)r->__x[1], (long)r->__x[2]);
+                if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            }
+            break;
+        }
+        case LX_write: {
+            int fd = (int)r->__x[0];
+            if (ilx_eventfd_is(fd) || ilx_full_is(fd)) {
+                handled = 0;
+            } else {
+                if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+                fast_ret = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, fd, (long)r->__x[1], (long)r->__x[2]);
+                if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            }
+            break;
+        }
+        default:
+            handled = 0;
+            break;
+        }
+        if (handled) {
+            if (fast_ret < 0 && fast_ret > -4096) {
+                int lx = ilx_errno_dw_to_lx((int)-fast_ret);
+                if (lx != (int)-fast_ret) fast_ret = -(long)lx;
+            }
+            r->__x[0] = (uint64_t)fast_ret;
+            r->__pc   = resume;
+            if (ilx_posix_timer_has_active() || ilx_sig_pending_ready()) {
+                if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_get_host_tcb(self));
+                if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+                ilx_posix_timer_reap();
+                ilx_sig_deliver_ready(uc);
+                ilx_sig_apply_tty_ucontext_mask(uc);
+                uint64_t back = ilx_thread_get_guest_tp(self);
+                if (!back) back = ilx_guest_tp;
+                if (back) ilx_gs_base_set(back);
+                if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            }
+            return;
+        }
+    }
+
+    if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_get_host_tcb(self));
+    if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+    ilx_trap_nr = (long)r->__x[8];
+    ilx_trap_guest_rsp = guest_rsp;
+
+    if (g_trace) {
+        tp("["); tdec(g_my_pid); tp("] TRAP at "); thex(pc);
+        tp(" (syscall "); tdec((long)r->__x[8]); tp(", insn "); thex(insn);
+        tp(")\n"); tflush();
+    }
+
+    if (insn != 0xd4200220u) {
+        tp("["); tdec(g_my_pid); tp("] SIGTRAP at "); thex(pc);
+        tp(" insn="); thex(insn); tp(" (not brk #0x11)\n"); tflush();
+        ilx_siginfo sinfo;
+        memset(&sinfo, 0, sizeof sinfo);
+        sinfo.lx_sig = 5 /* SIGTRAP */;
+        sinfo.code = 0x80 /* SI_KERNEL */;
+        if (ilx_sig_in_delivery() || ilx_sig_deliver(&sinfo, uc, 0) != 0) {
+            if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_guest_tp(guest_rsp));
+            g_exit_status = 133;
+            g_exiting = 1;
+        }
+    } else {
+        uint64_t a[6];
+        for (int i = 0; i < 6; i++) a[i] = r->__x[i];
+
+        int ctx_rewritten = 0;
+        long ret = dispatch(r->__x[8], a, pc, uc, &ctx_rewritten);
+
+        if ((ret == ILX_RESTACK_CHILD || ret == ILX_FORK_CHILD) && uc) {
+            arm_thread_state64_t *rs = &uc->uc_mcontext->__ss;
+            uint64_t child_sp = (ret == ILX_RESTACK_CHILD) ? g_child_stack : rs->__sp;
+            uint64_t child_pc = (ret == ILX_RESTACK_CHILD) ? g_child_resume : resume;
+            uint64_t regs[34];
+            for (int i = 0; i < 29; i++) regs[i] = rs->__x[i];
+            regs[0]  = 0;                       /* fork/clone returns 0 in child */
+            regs[29] = rs->__fp;
+            regs[30] = rs->__lr;
+            regs[31] = child_sp;
+            regs[32] = child_pc;
+            regs[33] = (uint64_t)rs->__cpsr;
+
+            if (g_trace) trace_call(r->__x[8], a, 0);
+
+            {   sigset_t empty;
+                sigemptyset(&empty);
+                sigprocmask(SIG_SETMASK, &empty, NULL);
+                ilx_sig_apply_tty_mask_now(ilx_sig_blocked());
+            }
+
+            {   uint64_t back = ilx_thread_guest_tp(guest_rsp);
+                if (!back) back = ilx_guest_tp;
+                ilx_gs_note(2, back, child_sp, 0);
+                if (back) ilx_gs_base_set(back);
+            }
+            ilx_runtime_leave();
+            ilx_fork_resume(regs, &uc->uc_mcontext->__ns);
+            for (;;) { }
+        }
+
+        if (ret == ILX_EXIT_THREAD && uc) {
+            arm_thread_state64_t *rs = &uc->uc_mcontext->__ss;
+            uint64_t esp = ilx_thread_exit_stack(self);
+            rs->__x[0] = (uint64_t)(uint32_t)a[0];
+            rs->__pc   = (uint64_t)(uintptr_t)ilx_thread_exit_stub;
+            rs->__sp   = esp ? esp : ((rs->__sp - 256) & ~15ULL);
+            if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            return;
+        }
+
+        if (g_trace) trace_call(r->__x[8], a, ret);
+
+        if (ret < 0 && ret > -4096) {
+            int lx = ilx_errno_dw_to_lx((int)-ret);
+            if (lx != (int)-ret) ret = -(long)lx;
+        }
+
+        if (!ctx_rewritten) {
+            r->__x[0] = (uint64_t)ret;
+            r->__pc   = resume;
+        }
+    }
+
+    if (g_exiting) {
+        if (g_trace) { tp("["); tdec(g_my_pid); tp("] real exit "); tdec(g_exit_status);
+                       tp("\n"); tflush(); }
+        if (g_verbose) {
+            ilx_rt_puts("["); ilx_rt_dec(g_my_pid);
+            ilx_rt_puts("] guest exited with status "); ilx_rt_dec(g_exit_status);
+            ilx_rt_puts("\n");
+        }
+        ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, g_exit_status);
+        for (;;) { }
+    }
+
+    if (!g_exiting) {
+        ilx_posix_timer_reap();
+        ilx_sig_deliver_ready(uc);
+        ilx_sig_apply_tty_ucontext_mask(uc);
+    }
+
+    {   uint64_t back = ilx_thread_get_guest_tp(self);
+        if (!back) back = ilx_guest_tp;
+        ilx_gs_note(2, back, guest_rsp, 0);
+        if (back) ilx_gs_base_set(back);
+    }
+    if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+}
+
+static int g_reporting;
+
+static void ilx_fault(int sig, siginfo_t *si, void *vctx)
+{
+    ucontext_t *uc = (ucontext_t *)vctx;
+    arm_thread_state64_t *r = &uc->uc_mcontext->__ss;
+    ilx_probe_fault(sig);
+    int was_in_runtime = ilx_in_trap();
+    int depth = g_reporting++;
+    uint64_t guest_rsp = r->__sp;
+    if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_host_tcb(guest_rsp));
+
+    if (depth > 2) { ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 128 + sig); for (;;) { } }
+    ilx_runtime_enter();
+
+    /* Emulate Linux-visible EL0 system register reads that XNU traps with SIGILL
+       (most notably `mrs xRt, ctr_el0` used by libgcc/libffi/V8 __clear_cache). */
+    if (!was_in_runtime && sig == SIGILL && !(r->__pc & 3) &&
+        r->__pc >= 0x10000 && r->__pc < 0x800000000000ULL) {
+        uint32_t insn = *(uint32_t *)(uintptr_t)r->__pc;
+        uint32_t op = insn & 0xffffffe0u;
+        unsigned rt = insn & 0x1fu;
+        int emu = 0;
+        uint64_t val = 0;
+        if (op == 0xd53b0020u) {
+            /* mrs xRt, ctr_el0: 64-byte DminLine/IminLine (safe for 64B & 128B lines) */
+            val = 0x8444c004ULL;
+            emu = 1;
+        } else if (op == 0xd53b00e0u) {
+            /* mrs xRt, dczid_el0: DZP=1 if trapped */
+            val = 0x10ULL;
+            emu = 1;
+        } else if (op == 0xd5380000u) {
+            /* mrs xRt, midr_el1: Apple implementer 0x61 */
+            val = 0x61000000ULL;
+            emu = 1;
+        }
+        if (emu) {
+            if (rt < 29) r->__x[rt] = val;
+            else if (rt == 29) r->__fp = val;
+            else if (rt == 30) r->__lr = val;
+            r->__pc += 4;
+            g_reporting = depth;
+            uint64_t back = ilx_thread_guest_tp(guest_rsp);
+            if (!back) back = ilx_guest_tp;
+            if (back) ilx_gs_base_set(back);
+            ilx_runtime_leave();
+            return;
+        }
+    }
+
+    /* Demand W^X for Apple Silicon JIT regions (MAP_JIT APRR or soft mprotect). */
+    if (!was_in_runtime && (sig == SIGBUS || sig == SIGSEGV)) {
+        uint64_t faddr = (uint64_t)(uintptr_t)si->si_addr;
+        ilx_jit_region jreg;
+        int jidx = -1;
+        if (jit_region_find(faddr, &jreg, &jidx)) {
+            static uint64_t j_last_pc, j_last_addr;
+            static int j_rep;
+            if (r->__pc == j_last_pc && faddr == j_last_addr) j_rep++;
+            else { j_last_pc = r->__pc; j_last_addr = faddr; j_rep = 1; }
+            if (j_rep < 4) {
+                uint64_t pg = faddr & ~ILX_PAGE_MASK;
+                int is_exec_fault = (r->__pc == faddr);
+                if (jreg.is_map_jit) {
+                    if (is_exec_fault) {
+                        if (jreg.hi - jreg.lo <= (1ULL << 20)) {
+                            __builtin___clear_cache((char *)(uintptr_t)jreg.lo,
+                                                    (char *)(uintptr_t)jreg.hi);
+                        } else {
+                            __builtin___clear_cache((char *)(uintptr_t)pg,
+                                                    (char *)(uintptr_t)(pg + ILX_PAGE_SIZE));
+                            if (jreg.last_wpg >= jreg.lo && jreg.last_wpg < jreg.hi &&
+                                jreg.last_wpg != pg)
+                                __builtin___clear_cache((char *)(uintptr_t)jreg.last_wpg,
+                                                        (char *)(uintptr_t)(jreg.last_wpg + ILX_PAGE_SIZE));
+                        }
+                        pthread_jit_write_protect_np(1);
+                    } else {
+                        if (jidx >= 0) g_jit_regions[jidx].last_wpg = pg;
+                        pthread_jit_write_protect_np(0);
+                    }
+                } else {
+                    if (is_exec_fault) {
+                        ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_mprotect,
+                                 (long)pg, (long)ILX_PAGE_SIZE, PROT_READ | PROT_EXEC);
+                        __builtin___clear_cache((char *)(uintptr_t)pg,
+                                                (char *)(uintptr_t)(pg + ILX_PAGE_SIZE));
+                    } else {
+                        ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_mprotect,
+                                 (long)pg, (long)ILX_PAGE_SIZE, PROT_READ | PROT_WRITE);
+                    }
+                }
+                g_reporting = depth;
+                uint64_t back = ilx_thread_guest_tp(guest_rsp);
+                if (!back) back = ilx_guest_tp;
+                if (back) ilx_gs_base_set(back);
+                ilx_runtime_leave();
+                return;
+            }
+        }
+    }
+
+    ilx_siginfo sinfo;
+    memset(&sinfo, 0, sizeof sinfo);
+    sinfo.lx_sig = ilx_sig_darwin_to_lx(sig);
+    sinfo.code = si->si_code;
+    sinfo.addr = si->si_addr;
+
+    {
+        static uint64_t last_pc, last_addr;
+        static int repeats;
+        if (r->__pc == last_pc && (uint64_t)(uintptr_t)si->si_addr == last_addr) {
+            if (++repeats >= 8) {
+                tp("["); tdec(g_my_pid);
+                tp("] the same guest fault 8 times: pc="); thex(r->__pc);
+                tp(" addr="); thex((uint64_t)(uintptr_t)si->si_addr);
+                tp(" -- giving up\n"); tflush();
+                ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 128 + sig);
+                for (;;) { }
+            }
+        } else { last_pc = r->__pc; last_addr = (uint64_t)(uintptr_t)si->si_addr; repeats = 1; }
+    }
+
+    if (!was_in_runtime && sinfo.lx_sig &&
+        ilx_sig_deliver(&sinfo, uc, 1) == 0) {
+        g_reporting = depth;
+        if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_guest_tp(guest_rsp));
+        ilx_runtime_leave();
+        return;
+    }
+
+    tp("["); tdec(g_my_pid); tp("] ");
+    if (was_in_runtime) tp("fault in the RUNTIME, not the guest: ");
+    else tp("guest ");
+    tp(sig == SIGBUS ? "SIGBUS" : (sig == SIGILL ? "SIGILL" :
+                                   (sig == SIGFPE ? "SIGFPE" : "SIGSEGV")));
+    tp(" at pc="); thex(r->__pc);
+    tp(" addr="); thex((uint64_t)(uintptr_t)si->si_addr);
+    tp("\n    x0="); thex(r->__x[0]);
+    tp(" x1="); thex(r->__x[1]);
+    tp(" x2="); thex(r->__x[2]);
+    tp(" x3="); thex(r->__x[3]);
+    tp("\n    x8="); thex(r->__x[8]);
+    tp(" sp="); thex(r->__sp);
+    tp(" fp="); thex(r->__fp);
+    tp(" lr="); thex(r->__lr);
+    if (!depth && r->__pc >= 0x10000 && r->__pc < 0x800000000000ULL && !(r->__pc & 3)) {
+        uint64_t w = 0;
+        if (ilx_mem_read(r->__pc, &w) == 0) { tp("\n    insn@pc="); thex(w & 0xffffffffULL); }
+    }
+    tp("\n"); tflush();
+    ilx_gs_dump();
+    ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 128 + sig);
+    for (;;) { }
+}
+#else /* __x86_64__ */
 static void ilx_trap(int sig, siginfo_t *si, void *vctx)
 {
     (void)sig; (void)si;
@@ -4175,6 +5024,7 @@ static void ilx_fault(int sig, siginfo_t *si, void *vctx)
     ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 128 + sig);
     for (;;) { }
 }
+#endif /* __aarch64__ */
 
 void ilx_trap_install(ilx_image *img)
 {

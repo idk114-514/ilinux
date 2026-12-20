@@ -1,89 +1,74 @@
-# ilinux
+# ilinux (`arm64` — Apple Silicon)
 
-Run unmodified Linux x86_64 binaries directly on Intel macOS — **no VM, no hypervisor, no kernel extension (kext)**.
+Run unmodified Linux `aarch64` PIE binaries directly on **Apple Silicon macOS (M1/M2/M3/M4+)** — **no VM, no hypervisor, no kernel extension, no entitlements**.
 
-`ilinux` is a userland Linux ELF loader and ABI compatibility layer for Intel Macs (from **OS X 10.8 Mountain Lion** through **macOS 13+**). It supports both **glibc** (e.g. Debian) and **musl** (e.g. Alpine) root filesystems, including package managers (`apt`, `apk`), HTTPS, multithreading, `python3`, `node`, `gcc`, and X11 GUI apps via XQuartz.
+> For Intel x86_64 Macs (OS X 10.8 – macOS 13+), see the `main` branch.
+
+`ilinux` (`arm64`) supports both **musl** (Alpine) and **glibc** (Debian/Ubuntu) root filesystems, including `apk`, HTTPS, multithreading (`clone`/`clone3` + `futex`), `python3`, `luajit`, **Node.js v22 (V8 + WebAssembly JIT)**, `openssl`, `perl`, and `xz`.
 
 ## Requirements
 
-- Intel (x86_64) Mac running OS X 10.8 or later
+- Apple Silicon (`arm64`) Mac running macOS 11+
 - Xcode or Command Line Tools (`xcrun clang`)
 
 ## Build
 
 ```sh
-# macOS 10.15 – 13+
+# Full macOS build (AMX + Metal GPU + USB modules)
 make
 
-# OS X 10.8
-xcrun make
-
-# Quick smoke test (runs bundled static Linux binary)
-make check
+# Modular build (e.g. without USB module for headless / future iOS port)
+make ILX_MOD_USB=0
 ```
 
-The compiled binary is at `build/ilinux`.
+Available compile-time module toggles:
+- `ILX_MOD_AMX=1` — Apple `Accelerate.framework` (AMX / SME `cblas` & `vDSP`)
+- `ILX_MOD_GPU=1` — Apple `Metal.framework` compute & device info
+- `ILX_MOD_USB=1` — USB-Serial (`/dev/ttyUSB*` / `/dev/ttyACM*`, DTR/RTS, `IOSSIOSPEED`)
 
 ## Getting Started
 
-This repository does **not** include a Linux root filesystem. By default, `ilinux` looks for one in `./root` (or the directory specified by `ILX_ROOT`).
+This repository does **not** include a Linux root filesystem. By default, `ilinux` looks for one in `./root` (or `ILX_ROOT`).
 
-### Option 1: Alpine Linux (fastest, ~4 MB)
+### Alpine Linux (`aarch64`, ~4 MB)
 
 ```sh
 mkdir -p root
-curl -fsSL https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/x86_64/alpine-minirootfs-3.25.1-x86_64.tar.gz \
+curl -fsSL https://dl-cdn.alpinelinux.org/alpine/v3.21/releases/aarch64/alpine-minirootfs-3.21.3-aarch64.tar.gz \
   | tar -xz -C root --exclude='./dev/*'
 echo "nameserver 1.1.1.1" > root/etc/resolv.conf
 
-# Start a shell
 ./build/ilinux /bin/sh
-
-# Install packages
-./build/ilinux /sbin/apk update
-./build/ilinux /sbin/apk add --no-cache curl python3
+./build/ilinux /sbin/apk add --no-cache curl python3 nodejs luajit
 ```
 
-### Option 2: Debian / Ubuntu (or any x86_64 rootfs)
+Inside the guest:
+- Host macOS files are accessible under `/host`.
+- Distro-independent hardware bridge libraries (`guest-libs/`) are mounted at `/ilx/lib` (or `ILX_LIBS`).
 
-Extract any x86_64 Linux rootfs (for example from `debootstrap` or `docker export`) into `./root`, or point `ILX_ROOT` to it:
+## Distro-Independent Bridge Libraries (`guest-libs/`)
+
+Build libc-free (`DT_NEEDED` empty, works on both musl and glibc) Linux `aarch64` `.so` libraries:
 
 ```sh
-ILX_ROOT=/path/to/debian-rootfs ./build/ilinux /bin/sh
+cd guest-libs && make
 ```
 
-Inside the guest, your macOS host filesystem is accessible under `/host`.
+- `/ilx/lib/libilx_cblas.so` — CBLAS & Fortran BLAS (`cblas_sgemm`, `cblas_dgemm`, `sgemm_`, `dgemm_`) → Apple AMX / SME (`Accelerate.framework`)
+- `/ilx/lib/libilx_gpu.so` — Zero-copy Unified Memory Metal GPU compute (`ilx_gpu_get_info`, `ilx_gpu_compute`, `ilx_gpu_vec_fma`, `ilx_gpu_matmul_f32`)
 
-## Useful Options
+## Key ARM64 Features
 
-- **Pre-patch binaries for faster startup** (optional, reversible):
-  ```sh
-  ./build/ilinux --patch ./root/lib ./root/usr/lib
-  ./build/ilinux --unpatch ./root/lib ./root/usr/lib
-  ```
-- **Run X11 GUI apps**: start [XQuartz](https://www.xquartz.org/) on macOS, then run with `DISPLAY` set:
-  ```sh
-  DISPLAY=:0 ./build/ilinux /usr/bin/xeyes
-  ```
-- **Environment variables**:
-  - `ILX_ROOT` — path to the Linux rootfs (default: `root`)
-  - `ILX_TRACE=1` — log Linux syscalls to stderr
-  - `ILX_VERBOSE=1` — print loader diagnostics
-  - `ILX_NO_VDSO=1` — disable the synthetic vDSO (`clock_gettime` / `gettimeofday`)
-
-## How It Works
-
-1. **Native ELF execution**: Loads the Linux executable and its dynamic linker (`PT_INTERP`) directly into the macOS process address space — CPU instructions run natively on Intel hardware.
-2. **On-the-fly instruction rewriting**: Uses the compact HDE64 decoder to patch Linux `syscall` instructions into `int3` traps and rewrite `%fs:` TLS accesses to `%gs:`.
-3. **Syscall & filesystem translation**: Translates Linux syscalls, signals, threads, sockets, `epoll`, SysV SHM, `/proc`, and root-jailed paths/symlinks onto macOS/Darwin APIs, plus a synthetic vDSO for fast `RDTSC`-based clock calls.
+- **Dynamic hardware capability passthrough**: Queries `sysctlbyname("hw.optional.arm.FEAT_*")` at runtime to populate `AT_HWCAP` / `AT_HWCAP2` and `/proc/cpuinfo` (no hardcoded chip model; enables hardware AES/SHA2/SHA3/PMULL/Atomics/DotProd on M1 and BF16/I8MM on M2+).
+- **Hybrid Apple Silicon JIT**: Non-fixed anonymous RWX `mmap` uses hardware `MAP_JIT` (APRR demand W^X); `MAP_FIXED` RWX and `mprotect(RWX)` (e.g. V8 code cages) use per-page Soft Demand W^X + EL0 `mrs ctr_el0` emulation.
+- **ARM64 vDSO**: `cntvct_el0`-based `clock_gettime` / `gettimeofday`.
+- **Zero-copy Host-Call Bus**: Direct userland `BLR` trampoline switching `tpidrro_el0` and Darwin pthread stack outside signal handlers.
 
 ## Limitations
 
-- **Intel x86_64 macOS only** (not compatible with Apple Silicon / ARM64).
-- Non-vDSO syscalls trap through `SIGTRAP`, so syscall-heavy workloads are slower than native Linux (compute-bound code runs near native speed).
-- Linux-specific kernel features such as namespaces, cgroups, `io_uring`, eBPF, seccomp, and KVM are not supported.
+- XNU enforces a 4 GB `__PAGEZERO` on `arm64`, so **PIE (`ET_DYN`)** binaries are required (non-PIE `ET_EXEC` linked at `0x400000` cannot map below 4 GB).
+- Linux-only kernel subsystems (namespaces, cgroups, `io_uring`, eBPF, seccomp, KVM) are not supported.
 
-## AI Disclosure & Credits
+## AI Disclosure
 
-- Portions of this project — including modern macOS compatibility fixes, extended syscall/X11/SHM support, vDSO & fast-path optimizations, symlink resolution fixes, and documentation — were developed and refined with the assistance of AI tools.
-- Uses the BSD-licensed HDE64 x86_64 instruction decoder in [src/hde/](src/hde/) (see [src/hde/LICENSE.txt](src/hde/LICENSE.txt)).
+Portions of this project — including the Apple Silicon `arm64` port, hybrid `MAP_JIT`/W^X JIT support, dynamic `AT_HWCAP` passthrough, modular Host-Call Bus, and libc-free guest bridge libraries — were developed and refined with the assistance of AI tools.
