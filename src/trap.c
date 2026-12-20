@@ -1,0 +1,4222 @@
+/*
+ * trap.c - the Linux system call layer.
+ *
+ * Every `syscall` instruction in the guest was rewritten to `int3; nop`, so each
+ * guest system call arrives here as SIGTRAP with the guest registers sitting in
+ * the signal's ucontext.  We translate the Linux syscall into Darwin calls,
+ * write the result into %rax, and return -- the guest resumes as if the kernel
+ * had answered.
+ *
+ * IMPORTANT: once the guest has a Linux TLS block in %gs, this code runs with a
+ * foreign %gs, so it must never call Darwin libc (printf, malloc, errno... all
+ * live off the TCB in %gs).  Only raw syscalls through ilx_raw() are safe.
+ */
+#include "ilx.h"
+
+#include <signal.h>
+#include <pthread.h>
+#include <ucontext.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/sysctl.h>
+#include <errno.h>
+#include <stdio.h>
+#include <unistd.h>
+#include <time.h>
+#include <sys/time.h>
+#include <sys/resource.h>
+#include <sys/mount.h>
+#include <sys/wait.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+
+/* Both systems use -2, but the macro is hidden behind feature-test guards. */
+#ifndef AT_FDCWD
+#define AT_FDCWD (-2)
+#endif
+#include <mach/mach_time.h>
+#include <mach/mach_vm.h>
+#include <stdlib.h>
+#include <mach-o/dyld.h>
+
+extern char **environ;
+#include <sys/mman.h>
+
+/* ---------------------------------------------------------------- output */
+
+void ilx_rt_puts(const char *s)
+{
+    size_t n = 0;
+    while (s[n]) n++;
+    if (n) ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, 2, (long)s, (long)n);
+}
+
+void ilx_rt_hex(uint64_t v)
+{
+    char b[19];
+    b[0] = '0'; b[1] = 'x';
+    for (int i = 0; i < 16; i++) {
+        int d = (int)((v >> ((15 - i) * 4)) & 0xf);
+        b[2 + i] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+    }
+    b[18] = 0;
+    ilx_rt_puts(b);
+}
+
+void ilx_rt_dec(long v)
+{
+    char b[24];
+    int i = 23;
+    b[i] = 0;
+    int neg = v < 0;
+    unsigned long u = neg ? (unsigned long)-v : (unsigned long)v;
+    if (!u) b[--i] = '0';
+    while (u) { b[--i] = (char)('0' + (u % 10)); u /= 10; }
+    if (neg) b[--i] = '-';
+    ilx_rt_puts(&b[i]);
+}
+
+/* ------------------------------------------------------- Linux syscalls */
+
+#define LX_read          0
+#define LX_write         1
+#define LX_open          2
+#define LX_close         3
+#define LX_lseek         8
+#define LX_mmap          9
+#define LX_mremap       25
+#define LX_msync        26
+#define LX_mprotect     10
+#define LX_munmap       11
+#define LX_brk          12
+#define LX_rt_sigaction 13
+#define LX_rt_sigprocmask 14
+#define LX_rt_sigreturn 15
+#define LX_ioctl        16
+#define LX_sysinfo      99
+#define LX_flock        73
+#define LX_setfsuid    122
+#define LX_setfsgid    123
+#define LX_getresuid   118
+#define LX_getresgid   120
+#define LX_setresuid   117
+#define LX_setresgid   119
+#define LX_setreuid    113
+#define LX_setregid    114
+#define LX_epoll_create 213
+#define LX_epoll_ctl    233
+#define LX_epoll_wait   232
+#define LX_epoll_pwait  281
+#define LX_epoll_create1 291
+#define LX_timerfd_create  283
+#define LX_timerfd_gettime 287
+#define LX_timerfd_settime 286
+#define LX_eventfd      284
+#define LX_eventfd2     290
+#define LX_sendfile     40
+#define LX_copy_file_range 326
+#define LX_fadvise64   221
+#define LX_readahead   187
+#define LX_rt_sigsuspend 130
+#define LX_socket       41
+#define LX_connect      42
+#define LX_accept       43
+#define LX_sendto       44
+#define LX_recvfrom     45
+#define LX_sendmsg      46
+#define LX_recvmsg      47
+#define LX_shutdown     48
+#define LX_bind         49
+#define LX_listen       50
+#define LX_getsockname  51
+#define LX_getpeername  52
+#define LX_socketpair   53
+#define LX_setsockopt   54
+#define LX_getsockopt   55
+#define LX_sendmmsg    307
+#define LX_recvmmsg    299
+#define LX_accept4     288
+#define LX_poll          7
+#define LX_select       23
+#define LX_pselect6    270
+#define LX_ppoll       271
+#define LX_signalfd    282
+#define LX_signalfd4   289
+#define LX_writev       20
+#define LX_readv        19
+#define LX_pread64      17
+#define LX_pwrite64     18
+#define LX_access       21
+#define LX_madvise      28
+#define LX_sched_getaffinity 204
+#define LX_nanosleep    35
+#define LX_pause        34
+#define LX_getitimer    36
+#define LX_alarm        37
+#define LX_setitimer    38
+#define LX_getpid       39
+#define LX_uname        63
+#define LX_fcntl        72
+#define LX_getcwd       79
+#define LX_stat          4
+#define LX_fstat         5
+#define LX_lstat         6
+#define LX_readlink     89
+#define LX_statfs      137
+#define LX_readlinkat  267
+#define LX_rt_sigpending 127
+#define LX_exit         60
+#define LX_getuid      102
+#define LX_getgid      104
+#define LX_geteuid     107
+#define LX_getegid     108
+#define LX_arch_prctl  158
+#define LX_getcwd       79
+#define LX_stat          4
+#define LX_fstat         5
+#define LX_lstat         6
+#define LX_readlink     89
+#define LX_statfs      137
+#define LX_readlinkat  267
+#define LX_gettid      186
+#define LX_futex       202
+#define LX_set_tid_address 218
+#define LX_exit_group  231
+#define LX_openat      257
+#define LX_newfstatat  262
+#define LX_set_robust_list 273
+#define LX_prlimit64   302
+#define LX_getrandom   318
+#define LX_memfd_create 319
+#define LX_inotify_init     253
+#define LX_inotify_add_watch 254
+#define LX_inotify_rm_watch 255
+#define LX_inotify_init1    294
+#define LX_dup          32
+#define LX_dup2         33
+#define LX_dup3        292
+#define LX_pipe         22
+#define LX_pipe2       293
+#define LX_clone        56
+#define LX_clone3     435
+#define LX_fork         57
+#define LX_vfork        58
+#define LX_execve       59
+#define LX_ptrace      101
+#define LX_wait4        61
+#define LX_getppid     110
+#define LX_getpgrp     111
+#define LX_getpgid     121
+#define LX_getsid      124
+#define LX_setpgid     109
+#define LX_setuid      105
+#define LX_setgroups   116
+#define LX_setgid      106
+#define LX_time        201
+#define LX_sched_yield   24
+#define LX_mincore       27
+#define LX_nanosleep     35
+#define LX_pause         34
+#define LX_umask         95
+#define LX_gettimeofday  96
+#define LX_truncate      76
+#define LX_ftruncate     77
+#define LX_fallocate    285
+#define LX_rename        82
+#define LX_creat         85
+#define LX_kill          62
+#define LX_tgkill       234
+#define LX_tkill        200
+#define LX_sigaltstack  131
+#define LX_getrusage     98
+#define LX_getrlimit     97
+#define LX_setrlimit    160
+#define LX_setsid       112
+#define LX_getgroups    115
+#define LX_fchdir        81
+#define LX_chdir         80
+#define LX_faccessat    269
+#define LX_faccessat2   439
+#define LX_fstatfs      138
+#define LX_mkdir         83
+#define LX_rmdir         84
+#define LX_link          86
+#define LX_unlink        87
+#define LX_symlink       88
+#define LX_chmod         90
+#define LX_fchmod        91
+#define LX_chown         92
+#define LX_fchown        93
+#define LX_lchown        94
+#define LX_fsync         74
+#define LX_fdatasync     75
+#define LX_utimes       235
+#define LX_futimesat    261
+#define LX_mkdirat      258
+#define LX_unlinkat     263
+#define LX_renameat     264
+#define LX_linkat       265
+#define LX_symlinkat    266
+#define LX_fchmodat     268
+#define LX_fchownat     260
+#define LX_utimensat    280
+#define LX_clock_gettime 228
+#define LX_clock_getres 229
+#define LX_clock_nanosleep 230
+#define LX_prctl       157
+#define LX_statx       332
+#define LX_getdents64  217
+#define LX_getdents     78
+#define LX_setxattr     188
+#define LX_lsetxattr    189
+#define LX_fsetxattr    190
+#define LX_getxattr     191
+#define LX_lgetxattr    192
+#define LX_fgetxattr    193
+#define LX_listxattr    194
+#define LX_llistxattr   195
+#define LX_flistxattr   196
+#define LX_removexattr  197
+#define LX_lremovexattr 198
+#define LX_fremovexattr 199
+#define LX_rseq        334
+#define LX_shmget       29
+#define LX_shmat        30
+#define LX_shmctl       31
+#define LX_shmdt        67
+#define LX_rt_sigqueueinfo   129
+#define LX_splice      275
+#define LX_tee         276
+#define LX_preadv      295
+#define LX_pwritev     296
+#define LX_rt_tgsigqueueinfo 297
+#define LX_syncfs      306
+#define LX_process_vm_readv  310
+#define LX_process_vm_writev 311
+#define LX_seccomp     317
+#define LX_bpf         321
+#define LX_execveat    322
+#define LX_membarrier  324
+#define LX_mlock2      325
+#define LX_preadv2     327
+#define LX_pwritev2    328
+#define LX_pkey_mprotect 329
+#define LX_pkey_alloc  330
+#define LX_pkey_free   331
+#define LX_io_uring_setup    425
+#define LX_io_uring_enter    426
+#define LX_io_uring_register 427
+#define LX_pidfd_open  434
+#define LX_close_range 436
+#define LX_openat2     437
+#define LX_epoll_pwait2 441
+#define LX_landlock_create_ruleset 444
+#define LX_futex_waitv 449
+
+#define LX_RLIMIT_CPU     0
+#define LX_RLIMIT_FSIZE   1
+#define LX_RLIMIT_DATA    2
+#define LX_RLIMIT_STACK   3
+#define LX_RLIMIT_CORE    4
+#define LX_RLIMIT_RSS     5
+#define LX_RLIMIT_NPROC   6
+#define LX_RLIMIT_NOFILE  7
+#define LX_RLIMIT_MEMLOCK 8
+#define LX_RLIMIT_AS      9
+
+#define ARCH_SET_GS 0x1001
+#define ARCH_SET_FS 0x1002
+#define ARCH_GET_FS 0x1003
+#define ARCH_GET_GS 0x1004
+
+static int g_verbose;
+static int g_exit_status;
+static int g_exiting;
+
+/* The guest's thread pointer -- Linux's %fs base, which we keep in %gs.  0 means
+   the guest has not set up TLS yet, so %gs is still Darwin's.  sig.c needs it
+   too: the guest's signal handlers run with the guest's TLS installed. */
+uint64_t ilx_guest_tp;
+
+/* vfork: pipe whose write end the child holds until it execs (see LX_vfork) */
+static int g_vfork_fd = -1;
+
+/* Per-fd memfd seals (F_ADD_SEALS / F_GET_SEALS for Wayland/GTK4/Chromium). */
+#define ILX_MAX_MEMFD_SEALS 128
+static struct { int fd; unsigned int seals; int allow_sealing; } g_memfd_seals[ILX_MAX_MEMFD_SEALS];
+
+static void memfd_seal_register(int fd, int allow_sealing)
+{
+    for (int i = 0; i < ILX_MAX_MEMFD_SEALS; i++) {
+        if (g_memfd_seals[i].fd == fd || g_memfd_seals[i].fd == 0) {
+            g_memfd_seals[i].fd = fd;
+            g_memfd_seals[i].seals = allow_sealing ? 0U : 1U /* F_SEAL_SEAL */;
+            g_memfd_seals[i].allow_sealing = allow_sealing;
+            return;
+        }
+    }
+}
+
+static void memfd_seal_closed(int fd)
+{
+    for (int i = 0; i < ILX_MAX_MEMFD_SEALS; i++)
+        if (g_memfd_seals[i].fd == fd) { g_memfd_seals[i].fd = 0; g_memfd_seals[i].seals = 0; }
+}
+
+/*
+ * The container's fake identity.  The guest starts as root and may "drop"
+ * privileges; nothing real moves (the Mac user's credentials are what access
+ * the files), but the values must be *recorded* because callers verify the
+ * drop.  apt's sandbox does setgroups/setresgid/setresuid and then checks
+ * getuid/getgid/getresuid/getresgid against the target -- with hardcoded 0s it
+ * failed with "Could not switch group" and the http method died.
+ */
+static uint32_t g_fuid, g_feuid, g_fsuid;
+static uint32_t g_fgid, g_fegid, g_fsgid;
+static uint32_t g_fgroups[64];
+static int      g_fngroups = -1;      /* -1: never set; report the Mac's groups */
+
+/* The container is root until the guest drops; anything in /proc that reports
+   an identity must use these, not the host's (the Mac user 502/staff), or
+   status, stat and ps tell three different stories. */
+void ilx_id_get(uint32_t out[6])
+{
+    out[0] = g_fuid;  out[1] = g_feuid; out[2] = g_fsuid;
+    out[3] = g_fgid;  out[4] = g_fegid; out[5] = g_fsgid;
+}
+
+
+/* strict mode (ILX_STRICT=1): an unknown syscall aborts the guest instead of
+   returning -ENOSYS.  Useful while bringing a guest up. */
+static int g_strict;
+void ilx_trap_set_strict(int v) { g_strict = v; }
+
+/* ILX_TRACE=1: log every translated call.  Indispensable when a guest stops
+   somewhere unexpected -- this is the strace of ilinux. */
+static int g_trace;
+void ilx_trap_set_trace(int v) { g_trace = v; }
+
+#define SP(i) ((const char *)(uintptr_t)a[i])
+
+/*
+ * Hand out an address-less mapping inside our own Linux-like region.
+ *
+ * The guest's ld.so anchors its library placement to the first address the
+ * kernel returns (+1 MB, measured), so it maps libraries *inside* this region.
+ * A plain bump pointer would then hand out an address on top of them and
+ * MAP_FIXED would wipe a library's code.  So ask the kernel what is already
+ * mapped and step over it.
+ */
+uint64_t ilx_mmap_region(uint64_t len)
+{
+    static uint64_t next;
+    if (!next) {
+        /* ILX_MMAP_BASE exists only for experiments: some guest programs
+           (gcc's garbage collector above all) behave differently depending on
+           where their anonymous mappings land, and this makes that variable
+           testable without a rebuild. */
+        const char *b = getenv("ILX_MMAP_BASE");
+        if (b && b[0]) {
+            next = (uint64_t)strtoull(b, NULL, 0);
+        } else {
+            /*
+             * Randomize the base, as Linux randomizes mmap_base for every
+             * process.  A fixed, page-aligned base gave every allocation the
+             * same low address bits, and that regularity was enough to turn a
+             * latent gcc bug into a reproducible ICE in compute_may_aliases
+             * (see the comment on the advance below).  The region starts well
+             * above 0x7f0000000000 (where the guest's ld-linux lives) and the
+             * 256 GB window stays far below the guest stack.  Page granularity
+             * keeps MAP_FIXED happy.
+             */
+            next = 0x7f4000000000ULL +
+                   ((uint64_t)(arc4random() & 0x3ffffff) << 12);
+        }
+    }
+
+    for (int tries = 0; tries < 4096; tries++) {
+        mach_vm_address_t a = next;
+        mach_vm_size_t size = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = mach_vm_region(mach_task_self(), &a, &size,
+                                          VM_REGION_BASIC_INFO_64,
+                                          (vm_region_info_t)&info, &cnt, &obj);
+        if (kr != KERN_SUCCESS) break;                 /* nothing there: free */
+        if (a >= next + len) break;                    /* first hole is past us */
+        next = (uint64_t)(a + size + 0xfffffULL) & ~0xfffffULL;
+    }
+    uint64_t got = next;
+    /* Pack the mappings page by page, the way Linux does.  Rounding every
+       allocation up to 1 MB (the old behaviour) gave every arena and every
+       malloc'd chunk the same low 20 bits.  gcc's garbage collector and hash
+       tables both key off addresses, and that artificial regularity was enough
+       to turn a latent tree-form-bitmap bug into a reproducible ICE in
+       compute_may_aliases -- the crash came and went with the region's base
+       address, and the same binary on Linux (where mmap packs page by page)
+       never hit it.  Keep the region start aligned, but advance by the
+       mapping's own pages. */
+    next += (len + 0xfffULL) & ~0xfffULL;
+    if (next & 0xfffULL) next = (next + 0xfffULL) & ~0xfffULL;
+    return got;
+}
+
+static long g_my_pid;
+
+/*
+ * Trace output is assembled into one buffer and emitted with a single write().
+ * One write per token turned a multi-process trace into interleaved garbage --
+ * the parent and each child share fd 2, so every line has to be atomic.
+ */
+static char g_tb[1024];   /* the fault report dumps 24 instruction bytes */
+static int  g_tn;
+
+static void tp(const char *s) { while (*s && g_tn < (int)sizeof g_tb - 1) g_tb[g_tn++] = *s++; }
+static void tdec(long v)
+{
+    char b[24]; int i = 23; b[i] = 0;
+    int neg = v < 0; unsigned long u = neg ? (unsigned long)-v : (unsigned long)v;
+    if (!u) b[--i] = '0';
+    while (u) { b[--i] = (char)('0' + (u % 10)); u /= 10; }
+    if (neg) b[--i] = '-';
+    tp(&b[i]);
+}
+static void thex(uint64_t v)
+{
+    char b[19]; b[0] = '0'; b[1] = 'x';
+    for (int i = 0; i < 16; i++) {
+        int d = (int)((v >> ((15 - i) * 4)) & 0xf);
+        b[2 + i] = (char)(d < 10 ? '0' + d : 'a' + d - 10);
+    }
+    b[18] = 0;
+    tp(b);
+}
+static void tflush(void)
+{
+    if (!g_tn) return;
+    /* ILX_TRACE_TS=1 prefixes each line with seconds since the trace began.
+       Without it a trace says *what* happened but not how long anything took,
+       which is exactly the question when something waits and never returns. */
+    static int ts = -1;
+    static struct timeval t0;
+    char out[1100];
+    int n = 0;
+    if (ts < 0) {
+        extern char **environ;
+        ts = 0;
+        for (char **e = environ; e && *e; e++)
+            if (e[0][0] == 'I' && strncmp(*e, "ILX_TRACE_TS=", 13) == 0) { ts = 1; break; }
+        gettimeofday(&t0, NULL);
+    }
+    if (ts) {
+        struct timeval tv;
+        gettimeofday(&tv, NULL);
+        long ms = (tv.tv_sec - t0.tv_sec) * 1000 + (tv.tv_usec - t0.tv_usec) / 1000;
+        char b[24]; int i = 0;
+        long v = ms; char d[20]; int k = 19; d[k] = 0;
+        if (!v) d[--k] = '0';
+        while (v) { d[--k] = (char)('0' + (v % 10)); v /= 10; }
+        b[i++] = '['; while (d[k]) b[i++] = d[k++]; b[i++] = ']'; b[i++] = ' ';
+        int copy = i < (int)sizeof out - g_tn ? i : 0;
+        memcpy(out, b, (size_t)copy);
+        n = copy;
+    }
+    if (n + g_tn <= (int)sizeof out) {
+        memcpy(out + n, g_tb, (size_t)g_tn);
+        ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, 2, (long)out, n + g_tn);
+    } else {
+        ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, 2, (long)g_tb, g_tn);
+    }
+    g_tn = 0;
+}
+
+/* Which argument of which call is a path (or a string) worth showing? */
+/*
+ * A guest symlink whose target starts with '/' must not be stored verbatim:
+ * the host would resolve it against the *Mac's* root.  Store the equivalent
+ * relative path instead, computed in host space from the link's own directory
+ * to the translated target -- so it works no matter whether the guest gave the
+ * link path as absolute or relative.  apt builds its
+ * /tmp/apt-dpkg-install-XXXXXX staging directory out of exactly such links
+ * (`.../000-tzdata.deb -> /var/cache/apt/archives/...`), and dpkg's stat()
+ * followed them to the Mac's /var/cache and failed with
+ * "cannot stat pathname".
+ *
+ * readlink() then reports the relative spelling rather than the absolute one
+ * the guest wrote.  Debian packages use relative links almost everywhere; the
+ * exceptions (apt's staging links, openssl's /usr/lib/ssl/certs) are only ever
+ * used as paths.
+ */
+static int lx_split_path(const char *p, char comp[][256], int max)
+{
+    int n = 0;
+    while (*p && n < max) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        int k = 0;
+        while (*p && *p != '/' && k < 255) comp[n][k++] = *p++;
+        comp[n][k] = 0;
+        n++;
+    }
+    return n;
+}
+
+static void lx_symlink_target(const char *linkhost, const char *target, char *out, size_t n)
+{
+    if (!target || target[0] != '/' || !ilx_fs_has_root()) {
+        if (n) snprintf(out, n, "%s", target ? target : "");
+        return;
+    }
+    char th[2048];
+    if (ilx_fs_path(target, th, sizeof th) != 0) {
+        if (n) snprintf(out, n, "%s", target);
+        return;
+    }
+    char dir[4096], tmp[4096], rp[4096];
+    snprintf(tmp, sizeof tmp, "%s", linkhost);
+    char *slash = strrchr(tmp, '/');
+    if (slash) *slash = 0; else snprintf(tmp, sizeof tmp, ".");
+    if (!realpath(tmp, dir)) { if (n) snprintf(out, n, "%s", target); return; }
+    if (realpath(th, rp)) snprintf(th, sizeof th, "%s", rp);
+
+    char a[64][256], b[64][256];
+    int na = lx_split_path(dir, a, 64);
+    int nb = lx_split_path(th, b, 64);
+    int common = 0;
+    while (common < na && common < nb && strcmp(a[common], b[common]) == 0) common++;
+
+    size_t o = 0;
+    for (int i = common; i < na; i++) {
+        if (o + 3 >= n) break;
+        out[o++] = '.'; out[o++] = '.'; out[o++] = '/';
+    }
+    for (int i = common; i < nb; i++) {
+        size_t len = strlen(b[i]);
+        if (o + len + 2 >= n) break;
+        memcpy(out + o, b[i], len); o += len;
+        if (i + 1 < nb) out[o++] = '/';
+    }
+    if (o == 0) out[o++] = '.';
+    out[o] = 0;
+}
+
+static int str_arg(uint64_t nr)
+{
+    switch (nr) {
+    case 2: case 4: case 6: case 21: case 76: case 80: case 82: case 83:
+    case 84: case 85: case 86: case 87: case 88: case 89: case 90: case 92:
+    case 94: case 133:
+        return 0;
+    case 254:                /* inotify_add_watch */
+        return 1;
+    case 257: case 258: case 260: case 262: case 263: case 264: case 265:
+    case 266: case 267: case 268: case 269:
+    case 280: case 261:              /* utimensat / futimesat */
+        return 1;
+    default:
+        return -1;
+    }
+}
+
+static void tpc(char c) { if (g_tn < (int)sizeof g_tb - 1) g_tb[g_tn++] = c; }
+
+static void tp_str(uint64_t ptr)
+{
+    const char *p = (const char *)(uintptr_t)ptr;
+    if (!p) { tp("NULL"); return; }
+    tpc('"');
+    for (int i = 0; i < 120 && p[i]; i++) {
+        unsigned char c = (unsigned char)p[i];
+        tpc((c >= 32 && c < 127) ? (char)c : '?');
+    }
+    tpc('"');
+}
+
+static void trace_call(uint64_t nr, const uint64_t *a, long ret)
+{
+    tp("["); tdec(g_my_pid); tp("] ");
+    tdec((long)nr);
+    tp("(");
+    int sa = str_arg(nr);
+    for (int i = 0; i < 6; i++) {
+        if (i) tp(", ");
+        if (i == sa) tp_str(a[i]); else thex(a[i]);
+    }
+    tp(") = "); tdec(ret);
+    /* symlink/rename carry a second path that the generic printer shows as hex;
+       when one of them misbehaves the pair is the whole question. */
+    if ((nr == 82 /*rename*/ || nr == 88 /*symlink*/) && a[1]) {
+        tp(" 2nd="); tp_str(a[1]);
+    } else if (nr == 264 /*renameat*/ && a[3]) {
+        tp(" 2nd="); tp_str(a[3]);
+    } else if (nr == 266 /*symlinkat*/ && a[2]) {
+        tp(" 2nd="); tp_str(a[2]);
+    }
+    if (nr == 7 /*poll*/ && ret > 0 && a[0]) {   /* show what came back ready */
+        const unsigned char *p = (const unsigned char *)(uintptr_t)a[0];
+        for (long i = 0; i < (long)a[1] && i < 4; i++) {
+            tp("  {fd="); tdec(*(const int *)(const void *)(p + i * 8));
+            tp(",ev="); thex(*(const unsigned short *)(const void *)(p + i * 8 + 4));
+            tp(",rev="); thex(*(const unsigned short *)(const void *)(p + i * 8 + 6));
+            tp("}");
+        }
+    }
+    tp("\n");
+    tflush();
+}
+
+/* ------------------------------------------------------- Linux syscalls */
+
+#define LX_read          0
+#define LX_write         1
+#define LX_open          2
+#define LX_close         3
+#define LX_lseek         8
+#define LX_mmap          9
+#define LX_mremap       25
+#define LX_msync        26
+#define LX_mprotect     10
+#define LX_munmap       11
+#define LX_brk          12
+#define LX_rt_sigaction 13
+#define LX_rt_sigprocmask 14
+#define LX_ioctl        16
+#define LX_writev       20
+#define LX_readv        19
+#define LX_pread64      17
+#define LX_pwrite64     18
+#define LX_access       21
+#define LX_madvise      28
+#define LX_sched_getaffinity 204
+#define LX_nanosleep    35
+#define LX_pause        34
+#define LX_getpid       39
+#define LX_uname        63
+#define LX_fcntl        72
+#define LX_getcwd       79
+#define LX_stat          4
+#define LX_fstat         5
+#define LX_lstat         6
+#define LX_readlink     89
+#define LX_statfs      137
+#define LX_readlinkat  267
+#define LX_exit         60
+#define LX_getuid      102
+#define LX_getgid      104
+#define LX_geteuid     107
+#define LX_getegid     108
+#define LX_arch_prctl  158
+#define LX_getcwd       79
+#define LX_stat          4
+#define LX_fstat         5
+#define LX_lstat         6
+#define LX_readlink     89
+#define LX_statfs      137
+#define LX_readlinkat  267
+#define LX_gettid      186
+#define LX_futex       202
+#define LX_set_tid_address 218
+#define LX_exit_group  231
+#define LX_openat      257
+#define LX_newfstatat  262
+#define LX_set_robust_list 273
+#define LX_prlimit64   302
+#define LX_getrandom   318
+#define LX_memfd_create 319
+#define LX_inotify_init     253
+#define LX_inotify_add_watch 254
+#define LX_inotify_rm_watch 255
+#define LX_inotify_init1    294
+#define LX_dup          32
+#define LX_dup2         33
+#define LX_dup3        292
+#define LX_pipe         22
+#define LX_pipe2       293
+#define LX_clone        56
+#define LX_clone3     435
+#define LX_fork         57
+#define LX_vfork        58
+#define LX_execve       59
+#define LX_ptrace      101
+#define LX_wait4        61
+#define LX_getppid     110
+#define LX_getpgrp     111
+#define LX_getpgid     121
+#define LX_setpgid     109
+#define LX_setuid      105
+#define LX_setgroups   116
+#define LX_setgid      106
+#define LX_time        201
+#define LX_sched_yield   24
+#define LX_mincore       27
+#define LX_nanosleep     35
+#define LX_pause         34
+#define LX_umask         95
+#define LX_gettimeofday  96
+#define LX_truncate      76
+#define LX_ftruncate     77
+#define LX_fallocate    285
+#define LX_rename        82
+#define LX_creat         85
+#define LX_kill          62
+#define LX_tgkill       234
+#define LX_tkill        200
+#define LX_sigaltstack  131
+#define LX_getrusage     98
+#define LX_getrlimit     97
+#define LX_setrlimit    160
+#define LX_setsid       112
+#define LX_getgroups    115
+#define LX_fchdir        81
+#define LX_chdir         80
+#define LX_faccessat    269
+#define LX_faccessat2   439
+#define LX_fstatfs      138
+#define LX_mkdir         83
+#define LX_rmdir         84
+#define LX_link          86
+#define LX_unlink        87
+#define LX_symlink       88
+#define LX_chmod         90
+#define LX_fchmod        91
+#define LX_chown         92
+#define LX_fchown        93
+#define LX_lchown        94
+#define LX_fsync         74
+#define LX_fdatasync     75
+#define LX_utimes       235
+#define LX_futimesat    261
+#define LX_mkdirat      258
+#define LX_unlinkat     263
+#define LX_renameat     264
+#define LX_linkat       265
+#define LX_symlinkat    266
+#define LX_fchmodat     268
+#define LX_fchownat     260
+#define LX_utimensat    280
+#define LX_clock_gettime 228
+#define LX_clock_getres 229
+#define LX_clock_nanosleep 230
+#define LX_prctl       157
+#define LX_statx       332
+#define LX_getdents64  217
+#define LX_getdents     78
+#define LX_setxattr     188
+#define LX_lsetxattr    189
+#define LX_fsetxattr    190
+#define LX_getxattr     191
+#define LX_lgetxattr    192
+#define LX_fgetxattr    193
+#define LX_listxattr    194
+#define LX_llistxattr   195
+#define LX_flistxattr   196
+#define LX_removexattr  197
+#define LX_lremovexattr 198
+#define LX_fremovexattr 199
+#define LX_rseq        334
+/* The miscellaneous Linux calls a container still answers.  Several of these
+   used to be ENOSYS, which made busybox mkfifo/mknod, sync, nice, ionice,
+   chroot and gdb's disable-randomization fail. */
+#define LX_times        100
+#define LX_syslog       103
+#define LX_capget       125
+#define LX_capset       126
+#define LX_utime        132
+#define LX_mknod        133
+#define LX_personality  135
+#define LX_getpriority  140
+#define LX_setpriority  141
+#define LX_sched_setparam 142
+#define LX_sched_getparam 143
+#define LX_sched_setscheduler 144
+#define LX_sched_getscheduler 145
+#define LX_sched_get_priority_max 146
+#define LX_sched_get_priority_min 147
+#define LX_sched_rr_get_interval 148
+#define LX_mlock        149
+#define LX_munlock      150
+#define LX_mlockall     151
+#define LX_munlockall   152
+#define LX_chroot       161
+#define LX_sync         162
+#define LX_settimeofday 164
+#define LX_mount        165
+#define LX_umount2      166
+#define LX_reboot       169
+#define LX_sethostname  170
+#define LX_setdomainname 171
+#define LX_sched_setaffinity 203
+#define LX_clock_settime 227
+#define LX_ioprio_set   251
+#define LX_ioprio_get   252
+#define LX_mknodat      259
+#define LX_get_robust_list 274
+#define LX_getcpu       309
+#define LX_rt_sigtimedwait 128
+#define LX_waitid       247
+#define LX_timer_create 222
+#define LX_timer_settime 223
+#define LX_timer_gettime 224
+#define LX_timer_getoverrun 225
+#define LX_timer_delete 226
+
+#define LX_RLIMIT_CPU     0
+#define LX_RLIMIT_FSIZE   1
+#define LX_RLIMIT_DATA    2
+#define LX_RLIMIT_STACK   3
+#define LX_RLIMIT_CORE    4
+#define LX_RLIMIT_RSS     5
+#define LX_RLIMIT_NPROC   6
+#define LX_RLIMIT_NOFILE  7
+#define LX_RLIMIT_MEMLOCK 8
+#define LX_RLIMIT_AS      9
+
+#define ARCH_SET_GS 0x1001
+#define ARCH_SET_FS 0x1002
+#define ARCH_GET_FS 0x1003
+#define ARCH_GET_GS 0x1004
+
+/* the guest's program break, in the Linux sense */
+static uint64_t g_brk_base, g_brk_cur, g_brk_end;
+
+/* --------------------------------------------------------- heap (brk) */
+
+static uint64_t heap_init(void)
+{
+    if (!g_brk_base) {
+        /* NOT right after the image, where Linux would put it: Darwin's own heap
+           and our signal stack live there, and the guest takes its heap with
+           MAP_FIXED.  See ilx_reserve_heap_area() in loader.c.
+           ILX_BRK_BASE is an experiment knob: gcc's behaviour is sensitive to
+           where its malloc heap lands, and this makes that variable testable
+           without a rebuild. */
+        const char *b = getenv("ILX_BRK_BASE");
+        g_brk_base = b && b[0] ? (uint64_t)strtoull(b, NULL, 0) : ILX_BRK_BASE;
+        g_brk_cur = g_brk_base;
+        g_brk_end = g_brk_base;
+    }
+    return g_brk_base;
+}
+
+static uint64_t sys_brk(uint64_t want)
+{
+    if (!g_brk_base) heap_init();
+    if (want == 0) return g_brk_cur;
+    if (want < g_brk_base) return g_brk_cur;           /* cannot shrink below base */
+    if (want > g_brk_end) {
+        uint64_t grow = (want - g_brk_end + 0xfffff) & ~0xfffffULL;
+        long r = ilx_raw(ILX_CLASS_UNIX | ILX_SYS_mmap, (long)g_brk_end, (long)grow,
+                         PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+        if (r < 0) return g_brk_cur;
+        g_brk_end += grow;
+    }
+    g_brk_cur = want;
+    if (g_brk_cur > g_brk_base) ilx_maps_add(g_brk_base, g_brk_cur, 3 /*rw*/, 0, "[heap]");
+    return g_brk_cur;
+}
+
+/* ------------------------------------------------------------- mmap glue */
+
+#define LX_MAP_SHARED     0x01
+#define LX_MAP_PRIVATE    0x02
+#define LX_MAP_FIXED      0x10
+#define LX_MAP_ANONYMOUS  0x20
+#define LX_MAP_GROWSDOWN  0x0100
+#define LX_MAP_NORESERVE  0x4000
+#define LX_MAP_POPULATE   0x8000
+#define LX_MAP_STACK      0x20000
+
+#define DARWIN_MAP_ANON   0x1000        /* note: 0x1000 on Darwin, 0x20 on Linux */
+
+static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, uint64_t off)
+{
+    int dflags = 0;
+    if (flags & LX_MAP_SHARED)  dflags |= MAP_SHARED;
+    if (flags & LX_MAP_PRIVATE) dflags |= MAP_PRIVATE;
+    if (flags & LX_MAP_FIXED)   dflags |= MAP_FIXED;
+    if (flags & LX_MAP_ANONYMOUS) dflags |= DARWIN_MAP_ANON;
+    if (!dflags) dflags = MAP_PRIVATE;
+
+    /*
+     * Where does an address-less mapping go?
+     *
+     * Linux hands out mmap addresses near the top of the address space.  Darwin,
+     * in a process whose main executable is pinned at 0x10000 (see the loader's
+     * link flags), happily hands out addresses *below* it -- 0x6000 was measured
+     * -- because the only thing reserving the low range is __PAGEZERO, which we
+     * deliberately shrank to 4 KB.  A guest's ld.so then adopts that as its TLS
+     * block and asks us for arch_prctl(ARCH_SET_FS, 0x6d40), putting its thread
+     * pointer somewhere no other part of the system expects memory to be.
+     *
+     * So address-less mappings come from our own Linux-like region instead, high
+     * above ld-linux (0x7f0000000000) and well below the guest stack.
+     */
+    if (!(flags & LX_MAP_FIXED) && addr == 0 && len) {
+        addr = ilx_mmap_region(len);
+        dflags |= MAP_FIXED;
+    }
+
+    if (g_verbose) {
+        ilx_rt_puts("[ilx] mmap(addr="); ilx_rt_hex(addr);
+        ilx_rt_puts(", len="); ilx_rt_hex(len);
+        ilx_rt_puts(", prot="); ilx_rt_dec(prot);
+        ilx_rt_puts(", flags="); ilx_rt_hex((uint64_t)flags);
+        ilx_rt_puts(", fd="); ilx_rt_dec(fd);
+        ilx_rt_puts(")\n");
+    }
+    long r = ilx_raw(ILX_CLASS_UNIX | ILX_SYS_mmap, (long)addr, (long)len,
+                     (long)prot, (long)dflags, (long)fd, (long)off);
+
+    /*
+     * This is where a shared library arrives: the guest's own ld.so maps it
+     * through this translation, and nothing in it can have run yet.  Rewriting it
+     * here is what makes the root a pristine Linux userland instead of a tree of
+     * patched binaries.  MAP_SHARED is left alone -- writing into a shared file
+     * mapping would change the file on disk, which is the one thing this is
+     * meant to avoid.
+     */
+    if (r > 0 && len) {
+        /* The guest's view of its own address space, for /proc/self/maps. */
+        char gp[512];
+        if (fd >= 0 && fcntl((int)fd, F_GETPATH, gp) == 0) {
+            char gname[512];
+            ilx_fs_guest_path(gp, gname, sizeof gname);
+            ilx_maps_add((uint64_t)r, (uint64_t)r + len, prot, off, gname);
+        } else {
+            ilx_maps_add((uint64_t)r, (uint64_t)r + len, prot, 0, "");
+        }
+    }
+    if (r > 0 && fd >= 0 && len && (prot & 4 /* PROT_EXEC */) && !(flags & LX_MAP_SHARED)) {
+        long n = ilx_patch_mapped((int)fd, off, (uint64_t)r, len, prot);
+        if (n && g_verbose) {
+            ilx_rt_puts("[ilx] patched "); ilx_rt_dec(n);
+            ilx_rt_puts(" item(s) in a library mapped at "); ilx_rt_hex((uint64_t)r);
+            ilx_rt_puts("\n");
+        }
+    }
+    return r;
+}
+
+/* -------------------------------------------------------------- uname */
+
+struct lx_utsname { char sysname[65], nodename[65], release[65], version[65], machine[65], domainname[65]; };
+
+static void fill_utsname(struct lx_utsname *u)
+{
+    const char *s;
+    s = "Linux";            memcpy(u->sysname, s, strlen(s));
+    s = "ilinux";           memcpy(u->nodename, s, strlen(s));
+    memcpy(u->release, ILX_UTS_RELEASE, strlen(ILX_UTS_RELEASE));
+    memcpy(u->version, ILX_UTS_VERSION, strlen(ILX_UTS_VERSION));
+    s = "x86_64";           memcpy(u->machine, s, strlen(s));
+    s = "(none)";           memcpy(u->domainname, s, strlen(s));
+}
+
+/* --------------------------------------------------------- getrandom */
+
+static long sys_getrandom(void *buf, size_t len, unsigned flags)
+{
+    (void)flags;
+    long fd = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_open, (long)"/dev/urandom", 0, 0);
+    if (fd < 0) {
+        /* fall back to something non-repeating enough to get a program started */
+        static uint64_t seed = 0x2545f4914f6cdd1dULL;
+        unsigned char *p = buf;
+        for (size_t i = 0; i < len; i++) {
+            seed ^= seed << 13; seed ^= seed >> 7; seed ^= seed << 17;
+            p[i] = (unsigned char)seed;
+        }
+        return (long)len;
+    }
+    long got = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)buf, (long)len);
+    ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, fd);
+    return got < 0 ? got : (long)len;
+}
+
+/* Linux struct statfs (120 bytes, all 8-byte fields) from Darwin's. */
+/* Linux filesystem magic numbers that programs actually check for. */
+#define LX_PROC_SUPER_MAGIC 0x9fa0
+#define LX_TMPFS_MAGIC      0x01021994
+#define LX_EXT4_MAGIC       0xEF53
+
+void ilx_statfs_to_lx_typed(const struct statfs *d, int64_t *o, int64_t magic)
+{
+    ilx_statfs_to_lx(d, o);
+    o[0] = magic;
+}
+
+void ilx_statfs_to_lx(const struct statfs *d, int64_t *o)
+{
+    memset(o, 0, 120);
+    o[0]  = LX_EXT4_MAGIC;                            /* f_type: ext2/3/4 */
+    o[1]  = d->f_bsize;
+    o[2]  = (int64_t)d->f_blocks;
+    o[3]  = (int64_t)d->f_bfree;
+    o[4]  = (int64_t)d->f_bavail;
+    o[5]  = (int64_t)d->f_files;
+    o[6]  = (int64_t)d->f_ffree;
+    memcpy(&o[7], &d->f_fsid, 8);
+    o[9]  = 255;                                      /* f_namelen */
+    o[10] = d->f_bsize;                               /* f_frsize  */
+    o[11] = d->f_flags;
+}
+
+/* Linux struct sysinfo: what free/uptime/vmstat read. */
+long ilx_sysinfo(void *out)
+{
+    unsigned char *b = (unsigned char *)out;
+    memset(b, 0, 112);
+    int64_t sec, nsec;
+    ilx_clock_monotonic(&sec, &nsec);
+    uint64_t total = 0, free_kb = 0, avail_kb = 0;
+    ilx_host_mem(&total, &free_kb, &avail_kb);
+    double l[3] = { 0, 0, 0 };
+    getloadavg(l, 3);
+    *(int64_t *)(b + 0)  = sec;
+    *(uint64_t *)(b + 8)  = (uint64_t)(l[0] * 65536.0);
+    *(uint64_t *)(b + 16) = (uint64_t)(l[1] * 65536.0);
+    *(uint64_t *)(b + 24) = (uint64_t)(l[2] * 65536.0);
+    *(uint64_t *)(b + 32) = total;
+    *(uint64_t *)(b + 40) = free_kb * 1024;
+    *(uint64_t *)(b + 56) = (total > avail_kb * 1024) ? total - avail_kb * 1024 : 0;
+    *(uint16_t *)(b + 80) = (uint16_t)ilx_proc_count();
+    *(uint64_t *)(b + 88) = total;
+    *(uint64_t *)(b + 96) = avail_kb * 1024;
+    *(uint32_t *)(b + 104) = 1;                       /* mem_unit */
+    return 0;
+}
+
+/* One monotonic clock for the runtime (clock_gettime and /proc/uptime). */
+void ilx_clock_monotonic(int64_t *sec, int64_t *nsec)
+{
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    uint64_t ns = mach_absolute_time() * (uint64_t)tb.numer / (uint64_t)tb.denom;
+    *sec = (int64_t)(ns / 1000000000ULL);
+    *nsec = (int64_t)(ns % 1000000000ULL);
+}
+
+/* ------------------------------------------------------------ dispatch */
+
+/*
+ * Translate a Darwin wait status into the Linux one a guest expects.  Two
+ * things differ from the "same encoding" the exit code suggests:
+ *
+ *   - a child killed by a signal carries Darwin's signal number in the low
+ *     bits (SIGUSR1 is 30 there, 10 here);
+ *   - a *stopped* child also carries a signal number (in the high bits), and
+ *     Darwin says "continued" by reporting a stop "by SIGCONT" -- status
+ *     (0x13 << 8) | 0x7f -- where Linux uses 0xffff.  A shell reading that
+ *     naively sees a child killed by an unknown signal.
+ */
+void ilx_wait_status_to_lx(int *status)
+{
+    int st = *status;
+    if ((st & 0x7f) == 0x7f) {                   /* stopped or continued */
+        int dsig = (st >> 8) & 0xff;
+        if (dsig == 19 /* Darwin SIGCONT */) { *status = 0xffff; return; }
+        int lx = ilx_sig_darwin_to_lx(dsig);
+        *status = ((lx ? lx : dsig) << 8) | 0x7f;
+        return;
+    }
+    int sig = st & 0x7f;
+    if (sig == 0) return;                        /* exited normally */
+    int lx = ilx_sig_darwin_to_lx(sig);
+    if (lx) *status = (st & ~0x7f) | lx;
+}
+
+/* Nonzero while *this thread's* trap handler is executing.  A signal that
+   arrives now is running nested in our own C context, so it may not be
+   delivered into the guest from there -- sig.c queues it instead (see
+   ilx_sig_async).  The state is per thread: a process-wide flag was cleared by
+   any other thread's trap, and Go's concurrent signals then built a guest
+   frame out of a runtime context. */
+int ilx_in_trap(void) { return ilx_thread_in_trap(); }
+volatile long ilx_trap_nr;   /* the syscall the trap handler is executing (debug) */
+volatile uint64_t ilx_trap_guest_rsp;
+long ilx_trap_current_nr(void) { return ilx_trap_nr; }
+void ilx_runtime_enter(void) { ilx_thread_enter_trap(); }
+void ilx_runtime_leave(void) { ilx_thread_leave_trap(); }
+
+/*
+ * Where a clone() child goes to pick up the stack its caller gave it, and where
+ * it goes afterwards.  Read by _ilx_child_restack in raw.S, which is written by
+ * hand for one reason: it must not clobber a single register.
+ *
+ * glibc's clone3 wrapper (sysdeps/unix/sysv/linux/x86_64/clone3.S) keeps the
+ * function to call in %rdx and its argument in %r8 *across the syscall*, and its
+ * child path goes straight to `call *%rdx` -- no stack preparation at all, just
+ * the stack the caller handed over.  An earlier version of this stub was an
+ * inline-asm statement with "r" operands, which lets the compiler choose the
+ * registers; it chose %rdx, so the child called the *stack address* instead of
+ * the function and died on it.
+ *
+ * Setting %rsp in the ucontext is not an option either: the trap epilogue always
+ * writes %rip back to the instruction after the syscall, so nothing set in the
+ * context survives it.
+ */
+uint64_t g_child_resume, g_child_stack;
+/* the stub itself lives in raw.S */
+
+/* Container-surface state (see the misc syscalls below). */
+static unsigned long g_persona;      /* PER_LINUX; ADDR_NO_RANDOMIZE is sticky */
+static uint64_t g_robust_list;       /* what set_robust_list registered (if anything) */
+
+/* "Now" on a Linux clock id.  macOS 10.8 has no clock_gettime: CLOCK_REALTIME
+   (0) is gettimeofday, everything else is mach_absolute_time.  Also used for
+   clock_nanosleep's absolute deadlines, which are times on that clock, not
+   durations. */
+static int lx_clock_now(int clock, int64_t *sec, int64_t *nsec)
+{
+    if (clock == 0) {
+        struct timeval tv;
+        if (gettimeofday(&tv, NULL) != 0) return -1;
+        *sec = tv.tv_sec;
+        *nsec = (int64_t)tv.tv_usec * 1000;
+        return 0;
+    }
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    uint64_t ns = mach_absolute_time() * (uint64_t)tb.numer / (uint64_t)tb.denom;
+    *sec = (int64_t)(ns / 1000000000ULL);
+    *nsec = (int64_t)(ns % 1000000000ULL);
+    return 0;
+}
+
+/* Shorten a relative sleep so a POSIX timer deadline is reached on time; the
+   caller returns EINTR when the shortened sleep ended because of the timer
+   (its signal is queued and delivered at trap exit). */
+static int sleep_cap_for_timer(struct timespec *req)
+{
+    int ms = ilx_posix_timer_next_ms();
+    if (ms < 0) return 0;
+    if (ms == 0) { req->tv_sec = 0; req->tv_nsec = 1; return 1; }
+    struct timespec c;
+    c.tv_sec = ms / 1000;
+    c.tv_nsec = (long)(ms % 1000) * 1000000;
+    if (c.tv_sec < req->tv_sec ||
+        (c.tv_sec == req->tv_sec && c.tv_nsec < req->tv_nsec)) *req = c;
+    return 1;
+}
+
+/* ------------------------------------------------------ waitid WNOWAIT -- */
+/*
+ * Linux's waitid(WNOWAIT) reports a child without reaping it; Darwin has no
+ * equivalent.  The child is reaped by the host wait, its raw status is kept
+ * here, and the next wait4/waitid that matches it consumes the entry.  Go's
+ * os.Process.blockUntilWaitable calls waitid(WEXITED|WNOWAIT) and then does a
+ * real Wait, so without this every Go child process failed with EINVAL.
+ */
+#define WAIT_SAVED_MAX 16
+static struct { int used; int pid; int status; uint64_t rusage[18]; }
+    g_wsaved[WAIT_SAVED_MAX];
+static pthread_mutex_t g_wsaved_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static int wait_saved_match(int want, int have)
+{
+    if (want > 0) return want == have;
+    return 1;                    /* -1/0/<-1 pgrp variants are rare here */
+}
+
+/* Return the saved child pid (>0) and copy its status; consume removes it. */
+static int wait_saved_take(int want, int *status, int consume, uint64_t *rusage)
+{
+    int found = -1;
+    pthread_mutex_lock(&g_wsaved_lock);
+    for (int i = 0; i < WAIT_SAVED_MAX; i++) {
+        if (!g_wsaved[i].used || !wait_saved_match(want, g_wsaved[i].pid)) continue;
+        found = g_wsaved[i].pid;
+        if (status) *status = g_wsaved[i].status;
+        if (rusage) memcpy(rusage, g_wsaved[i].rusage, sizeof g_wsaved[i].rusage);
+        if (consume) g_wsaved[i].used = 0;
+        break;
+    }
+    pthread_mutex_unlock(&g_wsaved_lock);
+    return found;
+}
+
+static void wait_saved_put(int pid, int status)
+{
+    pthread_mutex_lock(&g_wsaved_lock);
+    int slot = -1;
+    for (int i = 0; i < WAIT_SAVED_MAX; i++)
+        if (!g_wsaved[i].used) { slot = i; break; }
+    if (slot < 0) slot = 0;      /* full: overwrite one */
+    g_wsaved[slot].used = 1;
+    g_wsaved[slot].pid = pid;
+    g_wsaved[slot].status = status;
+    memset(g_wsaved[slot].rusage, 0, sizeof g_wsaved[slot].rusage);
+    pthread_mutex_unlock(&g_wsaved_lock);
+}
+
+static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
+                     int *ctx_rewritten)
+{
+    *ctx_rewritten = 0;
+    switch (nr) {
+    case LX_write: {
+        if (g_trace) { tp("[ilx] write fd="); tdec((long)a[0]); tp(" len="); tdec((long)a[2]); tp("\n"); tflush(); }
+        long w;
+        if (ilx_full_is((int)a[0])) w = -ILX_ENOSPC;      /* /dev/full */
+        else w = ilx_eventfd_is((int)a[0])
+               ? ilx_eventfd_write((int)a[0], (const void *)(uintptr_t)a[1], (size_t)a[2])
+               : ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, (long)a[0], (long)a[1], (long)a[2]);
+        if (g_trace) { tp("[ilx] write -> "); tdec(w); tp("\n"); tflush(); }
+        return w;
+    }
+
+    case LX_read:
+        if (ilx_signalfd_is((int)a[0]))
+            return ilx_signalfd_read((int)a[0], (void *)(uintptr_t)a[1], (size_t)a[2]);
+        if (ilx_timerfd_is((int)a[0]))
+            return ilx_timerfd_read((int)a[0], (void *)(uintptr_t)a[1], (size_t)a[2]);
+        if (ilx_eventfd_is((int)a[0]))
+            return ilx_eventfd_read((int)a[0], (void *)(uintptr_t)a[1], (size_t)a[2]);
+        if (ilx_inotify_is((int)a[0]))
+            return ilx_inotify_read((int)a[0], (void *)(uintptr_t)a[1], (size_t)a[2]);
+        return ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, (long)a[0], (long)a[1], (long)a[2]);
+
+    /* Darwin numbers: readv 120, writev 121, pread 153, pwrite 154.
+       The iovec layout is identical on both systems. */
+    case LX_readv:   return ilx_raw3(ILX_CLASS_UNIX | 120, (long)a[0], (long)a[1], (long)a[2]);
+    case LX_writev:  return ilx_raw3(ILX_CLASS_UNIX | 121, (long)a[0], (long)a[1], (long)a[2]);
+    case LX_pread64: return ilx_raw4(ILX_CLASS_UNIX | 153, (long)a[0], (long)a[1], (long)a[2], (long)a[3]);
+    case LX_pwrite64:return ilx_raw4(ILX_CLASS_UNIX | 154, (long)a[0], (long)a[1], (long)a[2], (long)a[3]);
+    case LX_preadv:
+    case LX_preadv2:
+    case LX_pwritev:
+    case LX_pwritev2: {
+        int is_write = (nr == LX_pwritev || nr == LX_pwritev2);
+        int fd = (int)a[0];
+        const struct { uint64_t base; uint64_t len; } *iov = (const void *)(uintptr_t)a[1];
+        int iovcnt = (int)a[2];
+        int64_t off = (int64_t)a[3];
+        if (iovcnt < 0 || iovcnt > 1024) return -ILX_EINVAL;
+        if (iovcnt == 0) return 0;
+        if (!iov) return -ILX_EFAULT;
+        if ((nr == LX_preadv2 || nr == LX_pwritev2) && off == -1)
+            return ilx_raw3(ILX_CLASS_UNIX | (is_write ? 121 : 120), fd, (long)a[1], iovcnt);
+        if (off < 0) return -ILX_EINVAL;
+        long total = 0;
+        for (int i = 0; i < iovcnt; i++) {
+            if (iov[i].len == 0) continue;
+            long n = ilx_raw4(ILX_CLASS_UNIX | (is_write ? 154 : 153),
+                              fd, (long)iov[i].base, (long)iov[i].len, (long)(off + total));
+            if (n < 0) return total > 0 ? total : n;
+            total += n;
+            if ((uint64_t)n < iov[i].len) break;
+        }
+        return total;
+    }
+
+    case LX_close_range: {
+        unsigned int first = (unsigned int)a[0];
+        unsigned int last  = (unsigned int)a[1];
+        unsigned int flags = (unsigned int)a[2];
+        if (first > last || (flags & ~6U)) return -ILX_EINVAL;
+        struct rlimit rl;
+        unsigned int lim = 4096;
+        if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 0 && rl.rlim_cur < 65536)
+            lim = (unsigned int)rl.rlim_cur;
+        if (last >= lim) last = lim - 1;
+        for (unsigned int fd = first; fd <= last; fd++) {
+            if ((int)fd == g_vfork_fd) continue;
+            if (flags & 4U /* CLOSE_RANGE_CLOEXEC */) {
+                fcntl((int)fd, F_SETFD, FD_CLOEXEC);
+            } else {
+                ilx_fs_forget((int)fd);
+                ilx_full_closed((int)fd);
+                ilx_net_closed((int)fd);
+                ilx_proc_closed((int)fd);
+                ilx_epoll_closed((int)fd);
+                ilx_eventfd_closed((int)fd);
+                ilx_timerfd_closed((int)fd);
+                ilx_signalfd_closed((int)fd);
+                ilx_inotify_closed((int)fd);
+                memfd_seal_closed((int)fd);
+                ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, (long)fd);
+            }
+        }
+        return 0;
+    }
+
+    case LX_close:
+        ilx_fs_forget((int)a[0]);            /* release any DIR we were holding */
+        ilx_full_closed((int)a[0]);          /* forget a /dev/full descriptor */
+        ilx_net_closed((int)a[0]);           /* drop abstract name / passcred */
+        ilx_proc_closed((int)a[0]);          /* remove a materialized /proc dir */
+        ilx_epoll_closed((int)a[0]);         /* free an epoll handle */
+        ilx_eventfd_closed((int)a[0]);       /* free an eventfd */
+        ilx_timerfd_closed((int)a[0]);       /* free a timerfd */
+        ilx_signalfd_closed((int)a[0]);      /* free a signalfd */
+        ilx_inotify_closed((int)a[0]);       /* free an inotify instance */
+        memfd_seal_closed((int)a[0]);
+        return ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, (long)a[0]);
+
+    case LX_mmap:
+        return sys_mmap(a[0], a[1], (int)a[2], (int)a[3], (int)a[4], a[5]);
+
+    case LX_mremap: {
+        /*
+         * Darwin has no mremap, and glibc's realloc reaches for it as soon as a
+         * block outgrows what malloc can shuffle -- which is why python printed
+         * "unimplemented Linux syscall 25" before every other line and then died
+         * in the middle of its own startup.
+         *
+         * Shrinking is exact: the pages past the new end go away.  Growing
+         * cannot be done in place (there is no way to ask Darwin for the pages
+         * after a mapping), so the move is the whole implementation: a fresh
+         * mapping of the new size, the old bytes copied into it, the old
+         * mapping dropped.  glibc always passes MREMAP_MAYMOVE, and with it the
+         * caller expects the address to be allowed to change.
+         */
+        uint64_t old_addr = a[0], old_size = a[1], new_size = a[2];
+        long flags = (long)a[3];
+        if (!old_addr || !new_size) return -22 /* EINVAL */;
+        uint64_t old_pages = (old_size + 0xfff) & ~0xfffULL;
+        uint64_t new_pages = (new_size + 0xfff) & ~0xfffULL;
+
+        if (new_pages <= old_pages) {
+            if (new_pages < old_pages)
+                ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_munmap,
+                         (long)(old_addr + new_pages), (long)(old_pages - new_pages), 0);
+            return (long)old_addr;
+        }
+        /* MREMAP_MAYMOVE is 1 and MREMAP_FIXED is 2 (this test used to be 0x2
+           -- the FIXED bit -- so every MREMAP_MAYMOVE grow answered ENOMEM,
+           and apt's package cache could never grow past its 24 MB Cache-Start:
+           "Dynamic MMap ran out of room"). */
+        if (!(flags & 1 /* MREMAP_MAYMOVE */)) return -12 /* ENOMEM */;
+
+        long n;
+        if ((flags & 2 /* MREMAP_FIXED */) && a[4]) {
+            n = sys_mmap((long)a[4], new_pages, 3 /* RW */,
+                         LX_MAP_PRIVATE | LX_MAP_ANONYMOUS | LX_MAP_FIXED, -1, 0);
+        } else {
+            n = sys_mmap(0, new_pages, 3 /* RW */, LX_MAP_PRIVATE | LX_MAP_ANONYMOUS, -1, 0);
+        }
+        if (n < 0) return n;
+        memcpy((void *)(uintptr_t)n, (const void *)(uintptr_t)old_addr, (size_t)old_size);
+        ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_munmap, (long)old_addr, (long)old_pages, 0);
+        return n;
+    }
+
+    case 277:   /* sync_file_range(fd, off, nbytes, flags) */
+        /*
+         * A write-back *hint*, by Linux's own documentation ("not necessary to
+         * call ... this is not a guarantee"), and Darwin has nothing like it.
+         * dpkg calls it as it unpacks each file; saying yes is the whole
+         * implementation.
+         */
+        return 0;
+
+    case LX_msync: {
+        /* msync(addr, len, flags).  MS_ASYNC (1) and MS_INVALIDATE (2) agree;
+           MS_SYNC is 4 on Linux and 0x10 on Darwin.  apt mmaps its package
+           cache and calls this after writing it -- without it every apt run
+           ended with "Unable to synchronize mmap - msync". */
+        int f = (int)a[2], dw = f & 3;
+        if (f & 4) dw |= 0x10;
+        return ilx_raw3(ILX_CLASS_UNIX | 65 /* msync */, (long)a[0], (long)a[1], dw);
+    }
+
+    case LX_munmap:
+        ilx_maps_remove(a[0], a[0] + a[1]);
+        return ilx_raw4(ILX_CLASS_UNIX | ILX_SYS_munmap, (long)a[0], (long)a[1], 0, 0);
+
+    case LX_pkey_mprotect:
+        if ((int)a[3] != 0) return -ILX_EINVAL;
+        /* fall through */
+    case LX_mprotect:
+        ilx_maps_protect(a[0], a[0] + a[1], (int)a[2]);
+        return ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_mprotect, (long)a[0], (long)a[1], (long)a[2]);
+
+    case LX_brk:
+        return (long)sys_brk(a[0]);
+
+    case LX_uname: {
+        struct lx_utsname u;
+        memset(&u, 0, sizeof u);
+        fill_utsname(&u);
+        memcpy((void *)(uintptr_t)a[0], &u, sizeof u);
+        return 0;
+    }
+
+    case LX_getdents64:
+        return ilx_fs_getdents64((int)a[0], (void *)(uintptr_t)a[1], (size_t)a[2]);
+
+    case LX_prctl:
+        /* glibc uses PR_SET_NAME / PR_GET_NAME and a few others; say yes. */
+        if (a[0] == 16 /* PR_GET_NAME */ && a[1]) { strcpy((char *)(uintptr_t)a[1], "ilinux"); return 0; }
+        return 0;
+
+    case LX_statx: {
+        /* statx(dirfd, pathname, flags, mask, buf).  The form that matters is
+           statx(fd, "", AT_EMPTY_PATH, ...): that is how Rust's std (and newer
+           coreutils) stats a descriptor it already has open.  Treating the
+           empty path as a path made sqv open its signature file successfully
+           and then declare it missing -- the whole apt signature check died on
+           this one call. */
+        const char *path = (const char *)(uintptr_t)a[1];
+        void *buf = (void *)(uintptr_t)a[4];
+        if (!buf) return -ILX_EFAULT;
+        if (!path) return -ILX_EFAULT;
+        if ((a[2] & 0x1000 /* AT_EMPTY_PATH */) && !*path)
+            return ilx_fs_statx_fd((int)a[0], buf);
+        int kind = (a[2] & 0x100 /* AT_SYMLINK_NOFOLLOW */) ? 1 : 0;
+        if ((int)a[0] != -100 /* AT_FDCWD */)
+            return ilx_fs_statx_at((int)a[0], path, buf, kind);
+        return ilx_fs_statx(path, buf, kind);
+    }
+
+    case LX_copy_file_range: {
+        /*
+         * copy_file_range(fd_in, off_in, fd_out, off_out, len, flags): a bounded
+         * copy between two descriptors, at explicit offsets when they are given.
+         * Darwin has no equivalent that both honours the offsets and works on any
+         * descriptor, so this is the loop Linux itself falls back to.
+         */
+        int fin = (int)a[0], fout = (int)a[2];
+        int64_t *oino = (int64_t *)(uintptr_t)a[1], *oout = (int64_t *)(uintptr_t)a[3];
+        size_t left = (size_t)a[4];
+        char buf[65536];
+        long total = 0;
+        while (left) {
+            size_t chunk = left < sizeof buf ? left : sizeof buf;
+            long r = oino
+                   ? ilx_raw4(ILX_CLASS_UNIX | 153 /* pread */, fin, (long)(uintptr_t)buf,
+                              (long)chunk, (long)(int)*oino)
+                   : ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fin, (long)(uintptr_t)buf, (long)chunk);
+            if (r <= 0) {
+                if (total) break;                 /* a short copy is legal */
+                return r;
+            }
+            long w = oout
+                   ? ilx_raw4(ILX_CLASS_UNIX | 154 /* pwrite */, fout, (long)(uintptr_t)buf,
+                              r, (long)(int)*oout)
+                   : ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, fout, (long)(uintptr_t)buf, r);
+            if (w != r) return total ? total : (w < 0 ? w : 0);
+            if (oino)  *oino  += r;
+            if (oout)  *oout += r;
+            total += r;
+            left  -= (size_t)r;
+        }
+        return total;
+    }
+
+    case LX_inotify_init:
+    case LX_inotify_init1:
+        return ilx_inotify_init(nr == LX_inotify_init1 ? (int)a[0] : 0);
+
+    case LX_inotify_add_watch:
+        return ilx_inotify_add_watch((int)a[0], SP(1), (uint32_t)a[2]);
+
+    case LX_inotify_rm_watch:
+        return ilx_inotify_rm_watch((int)a[0], (int)a[1]);
+
+    case LX_memfd_create: {
+        /*
+         * Darwin has no memfd, but an unlinked file in the temporary directory is
+         * the same thing for every use that matters: anonymous, shareable
+         * through its fd, and mmap-able (including MAP_SHARED, which is how
+         * glibc and python use it).  The name is only a label on Linux too.
+         */
+        const char *tmp = getenv("TMPDIR");
+        if (!tmp || !tmp[0]) tmp = "/tmp";
+        char path[1024];
+        snprintf(path, sizeof path, "%s/ilx-memfd-XXXXXX", tmp);
+        int fd = mkstemp(path);
+        if (fd < 0) return -(long)errno;
+        unlink(path);
+        if (a[1] & 1 /* MFD_CLOEXEC */) fcntl(fd, F_SETFD, FD_CLOEXEC);
+        memfd_seal_register(fd, (a[1] & 2 /* MFD_ALLOW_SEALING */) != 0);
+        return fd;
+    }
+
+    case LX_getrandom:
+        return sys_getrandom((void *)(uintptr_t)a[0], (size_t)a[1], (unsigned)a[2]);
+
+    /* ---- processes ---------------------------------------------------- */
+    case LX_vfork: {
+        /* Real vfork semantics: the parent stays suspended until the child
+           either execs or exits.  Emulated with a pipe -- the child inherits the
+           write end, the parent blocks reading it, and execve() closes it.
+           Without this, the busybox shell races with its own children. */
+        /* Both calls go through libc, for the two reasons that cost the most
+           time in this file: Darwin's raw pipe returns success *without writing
+           the descriptors* (so the child here closed whatever fd happened to be
+           in the array -- sometimes 0, which is how `tar czf` ended up with gzip
+           reporting "standard input: Bad file descriptor"), and the raw fork
+           leaves the child's libsystem state stale. */
+        int fds[2];
+        if (pipe(fds) != 0) return -ILX_ENOMEM;
+        long me  = ilx_raw0(ILX_CLASS_UNIX | 20 /* getpid */);
+        pid_t raw = fork();
+        long now = ilx_raw0(ILX_CLASS_UNIX | 20);
+        int  child = (raw == 0) || (now != me);
+        long pid = child ? 0 : raw;
+        g_my_pid = now;
+        if (raw < 0) {
+            ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, fds[0]);
+            ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, fds[1]);
+            return raw;
+        }
+        if (child) {                          /* child */
+            ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, fds[0]);
+            /* If this process is itself the child of an outer vfork(), the
+               pipe it holds belongs to *that* parent.  This fork must not
+               leave a copy of the write end in the new process: the outer
+               parent wakes when its own child execs or exits, not when some
+               descendant that happened to inherit the descriptor goes away. */
+            if (g_vfork_fd >= 0) {
+                ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, g_vfork_fd);
+                g_vfork_fd = -1;
+            }
+            g_vfork_fd = fds[1];
+            ilx_thread_fork_child();
+            ilx_sig_fork_child();                    /* the altstack is per thread */
+            ilx_ptrace_fork_child();
+            ilx_posix_timer_fork_child();
+            return ILX_FORK_CHILD;
+        }
+        ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, fds[1]);   /* parent: wait it out */
+        char b;
+        while (ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fds[0], (long)&b, 1) > 0) { }
+        ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, fds[0]);
+        return pid;
+    }
+
+    case LX_clone3: {
+        /*
+         * clone3(struct clone_args *args, size_t size) -- the same cloning with
+         * its arguments in a struct instead of six registers, and with two
+         * differences that matter: the stack is given as base + size (the child's
+         * %rsp is their sum, where plain clone() takes the top directly), and a
+         * size below the 64 bytes of the first version is rejected.
+         *
+         * glibc uses this for pthread_create on any kernel that has it, and
+         * falls back to clone() only on ENOSYS.  Python's threading and make's
+         * recipes both died on "unimplemented Linux syscall 435".
+         */
+        const uint64_t *ca = (const uint64_t *)(uintptr_t)a[0];
+        if ((uint64_t)a[1] < 64) return -22;              /* EINVAL */
+        uint64_t stack = ca[5] ? ca[5] + ca[6] : 0;       /* base + size = top */
+        /* Fold it into the clone form below and fall through: the flags, the
+           thread pointer, the tids and the vfork/spawn handling are identical. */
+        a[0] = ca[0];                                     /* flags            */
+        a[1] = stack;
+        a[2] = ca[3];                                     /* parent_tid       */
+        a[3] = ca[2];                                     /* child_tid        */
+        a[4] = ca[7];                                     /* tls              */
+        a[5] = 0;
+        nr = LX_clone;
+    }
+    /* fall through */
+    case LX_fork:
+    case LX_clone: {
+        /* Only fork-like clones (no new stack) are supported: a clone with a
+           stack means "thread", which needs its own %gs TLS and a Mach thread.
+           The child returns from the trap with %rax = 0, exactly like Linux. */
+        /*
+         * clone() with a stack is two different things.  With CLONE_THREAD it is
+         * a thread, which needs its own %gs TLS and a Mach thread -- not
+         * implemented.  Without it, it is vfork/posix_spawn: glibc's
+         * posix_spawn passes CLONE_VM|CLONE_VFORK and a stack, and that is how
+         * two programs out of three start a child (tar running gzip, xz, ...).
+         * Refusing that is why `tar czf` came back with "Broken pipe" and gzip
+         * with "standard input: Bad file descriptor".
+         *
+         * Emulating it with fork() is sound for the spawn case: the child is
+         * handed the given stack and the caller only waits for it to exec
+         * (a real vfork shares memory, but nothing in the spawn path depends on
+         * writes being visible to the parent before the exec).
+         */
+        uint64_t stack = (nr == LX_clone) ? a[1] : 0;
+        uint64_t flags0 = a[0];
+        if (stack && (flags0 & 0x00010000 /*CLONE_THREAD*/)) {
+            /* A guest thread: a real Darwin thread that continues at the
+               instruction after this clone (glibc's own wrapper calls the start
+               routine from there), with %gs set to the thread pointer glibc
+               passed in CLONE_SETTLS.  See thread.c. */
+            uint64_t cur_rsp = uc ? uc->uc_mcontext->__ss.__rsp : 0;
+            uint64_t regs[16];
+            if (uc) {
+                x86_thread_state64_t *rs = &uc->uc_mcontext->__ss;
+                regs[0] = rs->__rbx;  regs[1] = rs->__rbp;  regs[2] = rs->__r12;
+                regs[3] = rs->__r13;  regs[4] = rs->__r14;  regs[5] = rs->__r15;
+                regs[6] = rs->__rdi;  regs[7] = rs->__rsi;  regs[8] = rs->__rdx;
+                regs[9] = rs->__rcx;  regs[10] = rs->__r8;  regs[11] = rs->__r9;
+                regs[12] = rs->__r10; regs[13] = rs->__r11; regs[14] = rs->__rflags;
+                regs[15] = 0;
+            } else memset(regs, 0, sizeof regs);
+            return ilx_thread_spawn(flags0, stack, ilx_thread_guest_tp(cur_rsp),
+                                    ilx_sig_mask_for_rsp(cur_rsp),
+                                    rip + 1, 0, regs,
+                                    (int *)(uintptr_t)a[3],   /* clear_child_tid */
+                                    (int *)(uintptr_t)a[2],   /* parent_tid      */
+                                    (int *)(uintptr_t)a[3],   /* child_tid       */
+                                    a[4]);                    /* the new TLS     */
+        }
+        /*
+         * Go through libc's fork(), not the raw syscall.  The raw one returns
+         * the pid to the child as well (measured on 10.8, see the TRAP trace in
+         * README.md), but worse, it skips everything libsystem does for a new
+         * process: the child's TSD, its malloc state, its Mach port caches.
+         * A child from the raw call eventually fails inside libsystem with
+         * "(ipc/send) invalid destination port" -- it inherits cached ports
+         * that describe the *parent's* thread.
+         *
+         * The child is still identified by comparing getpid() across the call,
+         * because the raw return value cannot be trusted either way.
+         */
+        /*
+         * CLONE_VFORK means the parent is suspended until the child execs or
+         * exits, and glibc's posix_spawn depends on it: it mmaps a stack for the
+         * child, clones, and then munmaps that stack in the parent -- because
+         * with a real vfork the child has already exec'd and nothing can still be
+         * using it.  A plain fork() does not give that ordering: the parent ran
+         * on, unmapped the stack under the child, and the child faulted on it
+         * ("fault 11 in guest code, addr = the stack top").  That is what hung
+         * `os.system`, python's subprocess and make's recipes -- and it is why
+         * the failure moved around: whichever use of the stack came first was the
+         * one that died.
+         *
+         * So the parent waits on the same pipe the vfork() path uses: the child
+         * holds the write end in g_vfork_fd, execve() closes it on the way to the
+         * new program, and the child exiting closes it too.  The parent reads
+         * until EOF, which is exactly when a vfork parent would wake up.
+         */
+        int vfds[2] = { -1, -1 };
+        int vforking = (a[0] & 0x00004000 /* CLONE_VFORK */) && pipe(vfds) == 0;
+        if (!vforking) vfds[0] = vfds[1] = -1;
+
+        long me  = ilx_raw0(ILX_CLASS_UNIX | 20 /* getpid */);
+        pid_t raw = fork();
+        long now = ilx_raw0(ILX_CLASS_UNIX | 20);
+        if (raw < 0) {
+            if (vforking) { ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, vfds[0]);
+                            ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, vfds[1]); }
+            return -(long)errno;
+        }
+        int  child = (raw == 0) || (now != me);
+        long pid   = child ? 0 : raw;
+        g_my_pid = now;
+        if (child) {
+            /* POSIX resets the alternate signal stack in the child of fork(), and
+               Darwin does: every handler here is SA_ONSTACK, so without this the
+               child's first trap runs its handler on whatever stack the guest
+               happened to be on -- the stack posix_spawn allocated for it.  Put
+               the runtime's own stack back before the child goes anywhere. */
+            /* Only the calling thread survives: drop the dead siblings'
+               identities and runtime signal stacks, and re-key this process's
+               main thread to its new kernel id. */
+            ilx_thread_fork_child();
+            ilx_sig_fork_child();
+            /* A traced parent's channel is not the child's: Linux follows a
+               fork only with PTRACE_O_TRACEFORK, which is not emulated. */
+            ilx_ptrace_fork_child();
+            ilx_posix_timer_fork_child();   /* POSIX timers are not inherited */
+            /*
+             * Drop the inherited vfork write end.  The waiting parent is
+             * released by its own child's execve()/exit, not by an arbitrary
+             * descendant that inherited the descriptor: busybox timeout()
+             * vforks and the child then daemonizes by forking a grandchild,
+             * so the grandchild's copy kept the parent blocked for the whole
+             * timeout (and then the grandchild killed it) instead of the
+             * parent exec'ing the command at once.
+             */
+            if (g_vfork_fd >= 0) {
+                ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, g_vfork_fd);
+                g_vfork_fd = -1;
+            }
+        }
+        if (child && vforking) {
+            ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, vfds[0]);
+            g_vfork_fd = vfds[1];              /* execve() closes it: see above */
+        }
+
+        if (g_trace) {
+            tp("["); tdec(now); tp("] clone: "); tdec(raw);
+            tp(" from "); thex(rip);
+            tp(child ? "  <- CHILD\n" : "  <- parent\n"); tflush();
+        }
+        /* glibc fork() asks the kernel to publish the child tid in the child
+           memory (CLONE_CHILD_SETTID); do the same or THREAD_SELF stays stale. */
+        if (child && stack) {
+            g_child_stack  = stack;
+            g_child_resume = rip + 1;
+            return ILX_RESTACK_CHILD;      /* the epilogue points the child at it */
+        }
+        uint64_t flags = (nr == LX_clone) ? a[0] : 0;
+        if (child && (flags & 0x01000000) && a[3]) *(int *)(uintptr_t)a[3] = (int)now;
+        if (!child && (flags & 0x00100000) && a[2]) *(int *)(uintptr_t)a[2] = (int)pid;
+        if (child) return ILX_FORK_CHILD;
+        if (vforking) {                       /* the parent: wait the child out */
+            ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, vfds[1]);
+            char b;
+            while (ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, vfds[0], (long)&b, 1) > 0) { }
+            ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, vfds[0]);
+        }
+        return pid;
+    }
+
+    case LX_wait4: {
+        /* Darwin's wait4 has the same argument order and the same status
+           encoding (exit code in bits 8..15).
+
+           The difference is what happens when a signal arrives while it blocks.
+           Linux reaps a child that is already reapable *first* and only then
+           reports EINTR; Darwin returns EINTR without looking.  Now that a
+           signal handler can interrupt a blocking call here (see sig.c), a
+           shell with a SIGCHLD handler would see wait() fail with EINTR even
+           though the child is sitting there as a zombie -- which is exactly
+           what "unhandled signal kills" turned into: a wait that never reaped.
+           So on EINTR, look once more without blocking. */
+        /* WCONTINUED is 8 on Linux and 0x10 on Darwin (WNOHANG/WUNTRACED agree).
+           Reporting a stopped child only works if the flag arrives translated. */
+        long opts = (long)a[2];
+        if (opts & 8) opts = (opts & ~8L) | 0x10;
+        /* A child reported earlier by waitid(WNOWAIT) was reaped to learn its
+           status; hand that saved status over now. */
+        {   int sst = 0;
+            long sp = wait_saved_take((int)a[0], &sst, 1, NULL);
+            if (sp > 0) {
+                ilx_wait_status_to_lx(&sst);
+                if (a[1]) *(int *)(uintptr_t)a[1] = sst;
+                if (a[3]) memset((void *)(uintptr_t)a[3], 0, 144);
+                return sp;
+            }
+        }
+        long r = 0;
+        if ((int)a[0] > 0) {
+            int tp = (int)a[0];
+            /*
+             * A traced child's stop is not an OS state: the tracee reports it
+             * over its channel (ptrace.c).  The child may not have called
+             * PTRACE_TRACEME yet when this wait starts, though -- looking for
+             * the channel once and falling back to a kernel wait would race and
+             * hang forever, because a synthetic stop never wakes wait4.  Look
+             * for a kernel state or the channel for a short grace period first.
+             */
+            for (int i = 0; i < 50; i++) {
+                r = ilx_raw4(ILX_CLASS_UNIX | 7, tp, (long)a[1],
+                             (opts & ~0x60000000L) | 1 /* WNOHANG */, (long)a[3]);
+                if (r != 0) break;
+                if (ilx_ptrace_is_child(tp)) {
+                    int st = 0, real = 0;
+                    long pr = ilx_ptrace_wait(tp, (int)a[2], &st, &real);
+                    if (pr > 0) { if (a[1]) *(int *)(uintptr_t)a[1] = st; return pr; }
+                    if (!real) return pr;   /* WNOHANG with nothing pending */
+                    break;                  /* really exiting: reap below */
+                }
+                if (opts & 1 /* WNOHANG */) return 0;
+                struct timespec ts = { 0, 200000 };
+                nanosleep(&ts, NULL);
+            }
+            if (r == 0)
+                r = ilx_raw4(ILX_CLASS_UNIX | 7, tp, (long)a[1],
+                             opts & ~0x60000000L, (long)a[3]);
+        } else if ((int)a[0] == -1) {
+            int st = 0, wpid = 0, real = 0, kern = 0;
+            long pr = ilx_ptrace_wait_any((int)a[2], &st, &wpid, &real, &kern);
+            if (pr > 0) {
+                /* A synthetic ptrace stop is already in Linux's encoding; a
+                   status the Darwin kernel wrote is not (its SIGTSTP is 18,
+                   which Linux reads as SIGCONT -- that is how a stopped job
+                   got reported as "Continued"). */
+                if (kern) ilx_wait_status_to_lx(&st);
+                if (a[1]) *(int *)(uintptr_t)a[1] = st;
+                return pr;
+            }
+            if (!real) return pr == 0 ? 0 : pr;
+            /* a real exit is pending: reap it with the kernel below */
+            r = ilx_raw4(ILX_CLASS_UNIX | 7, -1, (long)a[1],
+                         opts & ~0x60000000L, (long)a[3]);
+        } else {
+            r = ilx_raw4(ILX_CLASS_UNIX | 7, (long)(int)a[0], (long)a[1],
+                         opts & ~0x60000000L, (long)a[3]);
+        }
+        if (r == -4 /* EINTR */ && !(opts & 1 /* WNOHANG */)) {
+            long r2 = ilx_raw4(ILX_CLASS_UNIX | 7, (long)(int)a[0],
+                               (long)a[1], (opts & ~0x60000000L) | 1, (long)a[3]);
+            if (r2 != 0) r = r2;         /* a child was there after all */
+        }
+        /* The signal that killed or stopped a child is in Darwin's numbering
+           here and has to be in Linux's (SIGUSR1 is 30 there, 10 here), or a
+           shell reports the wrong death. */
+        if (r > 0 && a[1]) {
+            int raw = *(int *)(uintptr_t)a[1];
+            ilx_wait_status_to_lx((int *)(uintptr_t)a[1]);
+            if (g_trace) {
+                tp("[ilx] wait4 pid="); tdec((long)r);
+                tp(" raw="); thex((uint64_t)(uint32_t)raw);
+                tp(" -> "); thex((uint64_t)(uint32_t)*(int *)(uintptr_t)a[1]);
+                tp("\n"); tflush();
+            }
+        }
+        return r;
+    }
+
+    case LX_waitid: {
+        /* waitid(idtype, id, siginfo, options, rusage).  idtype: P_ALL 0,
+           P_PID 1, P_PGID 2.  options: WNOHANG 1, WSTOPPED 2, WEXITED 4,
+           WCONTINUED 8, WNOWAIT 0x01000000.  WNOWAIT is emulated: the child is
+           reaped and its status saved for the next wait (see g_wsaved). */
+        int idtype = (int)a[0];
+        long id = (long)a[1];
+        int options = (int)a[3];
+        int wnowait = (options & 0x01000000) != 0;
+        if (!(options & (4 | 2 | 8))) return -ILX_EINVAL;
+        long wpid;
+        switch (idtype) {
+        case 0: wpid = -1; break;                   /* P_ALL */
+        case 1: wpid = id; break;                   /* P_PID */
+        case 2: wpid = id > 0 ? -id : 0; break;     /* P_PGID */
+        default: return -ILX_EINVAL;
+        }
+        int st = 0;
+        uint64_t ru[18];
+        memset(ru, 0, sizeof ru);
+        /* A previous WNOWAIT already reaped this child; report it again
+           (WNOWAIT) or consume it (a normal wait). */
+        long r = wait_saved_take((int)wpid, &st, wnowait ? 0 : 1, ru);
+        if (r <= 0) {
+            long wopts = 0;
+            if (options & 1) wopts |= 1;            /* WNOHANG */
+            if (options & 2) wopts |= 2;            /* WSTOPPED -> WUNTRACED */
+            if (options & 8) wopts |= 0x10;         /* WCONTINUED (Darwin) */
+            r = ilx_raw4(ILX_CLASS_UNIX | 7, wpid, (long)&st, wopts, 0);
+            if (r < 0) return r;
+            if (r == 0) return 0;                   /* WNOHANG: none ready */
+            /* Exits are reaped by the host; a stop is not, so it must not be
+               saved or the next wait would report it twice. */
+            if (wnowait && !WIFSTOPPED(st)) wait_saved_put((int)r, st);
+        }
+        /* The status now speaks Linux's numbering (SIGUSR1 10, not 30). */
+        ilx_wait_status_to_lx(&st);
+        unsigned char *si = (unsigned char *)(uintptr_t)a[2];
+        if (si) {
+            memset(si, 0, 128);
+            int code, status;
+            if (WIFEXITED(st)) { code = 1; status = WEXITSTATUS(st); }
+            else if (WIFSIGNALED(st)) {
+                code = WCOREDUMP(st) ? 3 : 2;
+                status = WTERMSIG(st);
+            } else if (WIFSTOPPED(st)) {
+                code = 5;
+                status = WSTOPSIG(st);
+            } else { code = 6; status = 18 /* SIGCONT */; }
+            *(int32_t *)(si + 0) = 17;              /* SIGCHLD */
+            *(int32_t *)(si + 4) = 0;               /* si_errno */
+            *(int32_t *)(si + 8) = code;
+            *(int32_t *)(si + 16) = (int32_t)r;     /* si_pid */
+            *(uint32_t *)(si + 20) = 0;             /* si_uid: container root */
+            *(int32_t *)(si + 24) = status;         /* si_status */
+        }
+        if (a[4]) memcpy((void *)(uintptr_t)a[4], ru, sizeof ru);   /* rusage */
+        return 0;
+    }
+
+    case LX_ptrace: {
+        /* see src/ptrace.c: the tracee and the tracer are both this runtime,
+           and the channel between them is a pair of FIFOs */
+        return ilx_ptrace((int)a[0], (int)a[1], (void *)(uintptr_t)a[2],
+                          (void *)(uintptr_t)a[3]);
+    }
+
+    case LX_execveat: {
+        int dirfd = (int)a[0];
+        const char *p = (const char *)(uintptr_t)a[1];
+        int flags = (int)a[4];
+        static char execat_host[2048];
+        if ((flags & 0x1000 /* AT_EMPTY_PATH */) && (!p || !p[0])) {
+            if (fcntl(dirfd, F_GETPATH, execat_host) < 0) return -(long)errno;
+        } else {
+            if (!p) return -ILX_EFAULT;
+            int e = ilx_fs_path_at_ex(dirfd, p, execat_host, sizeof execat_host,
+                                      (flags & 0x100 /* AT_SYMLINK_NOFOLLOW */) ? 0 : 1);
+            if (e != 0) return e;
+        }
+        a[0] = (uint64_t)(uintptr_t)execat_host;
+        a[1] = a[2];
+        a[2] = a[3];
+        a[5] = 1;  /* sentinel: a[0] is already a host path */
+        /* fall through to LX_execve */
+    }
+    case LX_execve: {
+        /*
+         * The only way to give the new program a *clean* address space -- fresh
+         * mappings, no stale %gs, CLOEXEC honoured, signal dispositions reset --
+         * is a real exec.  We cannot exec an ELF, but ilinux itself is a Mach-O:
+         * exec *ourselves* with the new guest path, and the new instance loads it
+         * from scratch exactly as it would from the command line.  The pid is
+         * preserved, so the shell's fork/wait bookkeeping stays correct.
+         *
+         * (Earlier this loaded the image in-process; the exec'd program then
+         * started on top of the old program's leftovers and died in ash's
+         * startup -- see the rip=0x4a9367 note in README.md.)
+         */
+        const char *path = (const char *)(uintptr_t)a[0];
+        char **argv = (char **)(uintptr_t)a[1];
+        if (!path) return -ILX_EFAULT;
+
+        char me[1024];
+        uint32_t mesz = sizeof me;
+        if (_NSGetExecutablePath(me, &mesz) != 0) return -(long)ENAMETOOLONG;
+
+        /* Hand the new instance a path it can open: /proc/self/exe only makes
+           sense in *this* process, so translate through the root first.  The
+           result must be *absolute*: a relative one ("./busybox" is what busybox
+           execs itself as) is resolved by the next instance against *its*
+           current directory, which by then may be anywhere. */
+        char host[2048], abs[4096];
+        if (nr == LX_execveat && a[5] == 1) {
+            snprintf(host, sizeof host, "%s", path);
+        } else {
+            if (ilx_fs_path(path, host, sizeof host) != 0) return -ILX_ENOENT;
+        }
+        /* The file must be there and executable, or execvp's PATH search cannot
+           work at all: every candidate would "succeed", the new instance would
+           then fail to open it and die, and the search would never reach the
+           next directory (that is why `tar czf` could not find gzip). */
+        if (access(host, X_OK) != 0) return -(long)errno;
+        if (host[0] != '/' && realpath(host, abs)) {
+            size_t n = strlen(abs);
+            if (n < sizeof host) memcpy(host, abs, n + 1);
+        }
+
+        /*
+         * Count the whole argument vector, not the first 128 entries.
+         *
+         * The cap used to be 128, which silently dropped the tail of every
+         * long command line: split-include runs `find * -maxdepth 0 -printf
+         * ...` in include/config, where `*` expands to 502 names, so `find`
+         * lost its options and fell back to its default recursive -print.
+         * Directories then appeared in the list of "files", and the build
+         * died with "split-include: add: Is a directory".
+         *
+         * Linux's own limit is the size of the argument block (2 MB); the
+         * matching cap here is 2 MB of pointers, and the stack builder in
+         * loader.c is the one that enforces the byte limit.  Truncating is
+         * never right: answer E2BIG instead.
+         */
+        int argc = 0;
+        while (argv && argv[argc]) {
+            if (argc == 262144) return -ILX_E2BIG;      /* 2 MB of pointers */
+            argc++;
+        }
+
+        /*
+         * A script is executed by its interpreter; the kernel does this by
+         * reading the "#!" line, so we have to as well.  dpkg runs
+         * /usr/sbin/dpkg-preconfigure, a perl script, and without this every
+         * `apt install` died with "dpkg-preconfigure: not an ELF file".
+         *
+         * Linux hands the interpreter: argv = {interp, [one optional arg],
+         * path-as-given, original argv[1..]}.  The script path in that list is
+         * the *guest's* name for it, not the host path we load from.
+         */
+        char interp[512] = "", interp_opt[256] = "";
+        {
+            int fd = open(host, O_RDONLY);
+            if (fd >= 0) {
+                char line[400];
+                ssize_t n = read(fd, line, sizeof line - 1);
+                close(fd);
+                if (n >= 2 && line[0] == '#' && line[1] == '!') {
+                    line[n] = 0;
+                    char *s = line + 2;
+                    while (*s == ' ' || *s == '\t') s++;
+                    char *e = s;
+                    while (*e && *e != ' ' && *e != '\t' && *e != '\n' && *e != '\r') e++;
+                    size_t k = (size_t)(e - s);
+                    if (k > 0 && k < sizeof interp) {
+                        memcpy(interp, s, k); interp[k] = 0;
+                        while (*e == ' ' || *e == '\t') e++;
+                        char *o = e;
+                        while (*o && *o != '\n' && *o != '\r') o++;
+                        while (o > e && (o[-1] == ' ' || o[-1] == '\t')) o--;
+                        size_t m = (size_t)(o - e);
+                        if (m && m < sizeof interp_opt) {
+                            memcpy(interp_opt, e, m); interp_opt[m] = 0;
+                        }
+                    }
+                }
+            }
+        }
+
+        const char *load_host = host;
+        char interp_host[2048];
+        if (interp[0]) {
+            if (ilx_fs_path(interp, interp_host, sizeof interp_host) != 0)
+                return -ILX_ENOENT;
+            if (interp_host[0] != '/' && realpath(interp_host, abs)) {
+                size_t n = strlen(abs);
+                if (n < sizeof interp_host) memcpy(interp_host, abs, n + 1);
+            }
+            load_host = interp_host;
+        }
+
+        char **nargv = calloc((size_t)argc + 5, sizeof *nargv);
+        if (!nargv) return -ILX_ENOMEM;
+        nargv[0] = me;                       /* our own Mach-O                */
+        nargv[1] = strdup(load_host);        /* what to load, already rebased */
+        if (interp[0]) {
+            int j = 2;
+            if (interp_opt[0]) nargv[j++] = strdup(interp_opt);
+            nargv[j++] = (char *)path;       /* the script, as the guest named it */
+            for (int i = 1; i < argc; i++) nargv[j++] = argv[i];
+            nargv[j] = NULL;
+            setenv("ILX_ARGV0", interp, 1);
+        } else {
+            for (int i = 1; i < argc; i++) nargv[i + 1] = argv[i];
+            nargv[argc + 1] = NULL;
+            /* The guest's argv[0] need not equal the path it exec'd, so pass it
+               separately; main.c substitutes it when building the new stack. */
+            if (argv && argv[0]) setenv("ILX_ARGV0", argv[0], 1);
+        }
+        /* The translated path must survive translation-free: see main.c. */
+        setenv("ILX_EXECHOST", load_host, 1);
+
+        if (g_trace) {
+            tp("["); tdec(g_my_pid); tp("] execve -> re-exec self for "); tp(path);
+            tp("\n"); tflush();
+        }
+        if (g_vfork_fd >= 0) {              /* release a waiting vfork parent */
+            ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_close, g_vfork_fd);
+            g_vfork_fd = -1;
+        }
+
+        /*
+         * The new program must inherit the *guest's* environment, which is the
+         * envp it passed to execve -- not `environ`, which is still the array
+         * this process started with.  glibc's setenv updated the guest's copy
+         * only, so anything the old program set right before exec was silently
+         * dropped.  That is how apt lost DPKG_FRONTEND_LOCKED=1 on its way to
+         * dpkg: dpkg then tried to take the frontend lock a second time, saw
+         * apt holding it, and every install ended with
+         * "dpkg frontend lock was locked by /usr/bin/dpkg process with pid N".
+         *
+         * As on Linux the environment is copied (the pointers are the guest's,
+         * and the kernel copies the strings during exec), with our two private
+         * variables appended.
+         */
+        char **genv = (char **)(uintptr_t)a[2];
+        int envc = 0;
+        while (genv && genv[envc] && envc < 4096) envc++;
+        /* Our own ILX_* variables live in the *host* environment (main.c keeps
+           them out of the guest's, which is why the guest env passed to execve
+           has none of them); they still have to reach the next instance --
+           ILX_ROOT above all, or a re-exec after a chdir into the root would
+           resolve "root" against the new directory and open "root/root/lib...". */
+        int hostv = 0;
+        while (environ[hostv] && hostv < 4096) hostv++;
+        char **nenv = calloc((size_t)envc + (size_t)hostv + 8, sizeof *nenv);
+        if (!nenv) return -ILX_ENOMEM;
+        int j = 0;
+        for (int i = 0; i < envc; i++) {
+            if (strncmp(genv[i], "ILX_ARGV0=", 10) == 0 ||
+                strncmp(genv[i], "ILX_EXECHOST=", 13) == 0) continue;
+            nenv[j++] = genv[i];
+        }
+        for (int i = 0; i < hostv; i++) {
+            if (strncmp(environ[i], "ILX_", 4) != 0) continue;
+            if (strncmp(environ[i], "ILX_ARGV0=", 10) == 0 ||
+                strncmp(environ[i], "ILX_EXECHOST=", 13) == 0) continue;
+            nenv[j++] = environ[i];
+        }
+        char ev[4096];
+        /* If the tracer saw this execve's entry stop, it expects the pair to be
+           completed: Linux reports execve's exit stop after the exec event, and
+           that stop has to come from the *new* image (the old one is gone).
+           The flag rides through exec and main() reports the stop. */
+        if (ilx_ptrace_traced()) {
+            char eo[64];
+            if (ilx_ptrace_entry_stopped() && ilx_ptrace_mode() == 1 /* M_SYSCALL */)
+                nenv[j++] = "ILX_PTRACE_EXEC_ENTRY=1";
+            snprintf(eo, sizeof eo, "ILX_PTRACE_OPTS=%d", ilx_ptrace_options());
+            nenv[j++] = strdup(eo);
+        }
+        snprintf(ev, sizeof ev, "ILX_ARGV0=%s", getenv("ILX_ARGV0") ? getenv("ILX_ARGV0") : path);
+        nenv[j++] = strdup(ev);
+        snprintf(ev, sizeof ev, "ILX_EXECHOST=%s", load_host);
+        nenv[j++] = strdup(ev);
+        nenv[j] = NULL;
+
+        execve(me, nargv, nenv);
+        return -(long)errno;                /* only on failure */
+    }
+
+    /* dup is easy to forget and shells lean on it heavily: busybox's ash saves
+       a descriptor with dup() before redirecting, and without it the save
+       silently fails and the restore clobbers fd 0. */
+    case LX_dup: {
+        int r = dup((int)a[0]);
+        if (r >= 0 && ilx_full_is((int)a[0])) ilx_full_register(r);
+        if (r >= 0) ilx_net_dup((int)a[0], r);
+        return r < 0 ? -(long)errno : r;
+    }
+    case LX_dup2: {
+        if (g_trace) {
+            long ok0 = ilx_raw3(ILX_CLASS_UNIX | 92 /* fcntl F_GETFD */, (long)a[0], 1, 0);
+            long ok1 = ilx_raw3(ILX_CLASS_UNIX | 92, (long)a[1], 1, 0);
+            tp("["); tdec(g_my_pid); tp("] dup2("); tdec((long)a[0]); tp(",");
+            tdec((long)a[1]); tp(") oldfd "); tp(ok0 < 0 ? "BAD" : "ok");
+            tp(", newfd "); tp(ok1 < 0 ? "BAD" : "ok"); tp("\n"); tflush();
+        }
+        int was_full = ilx_full_is((int)a[0]);   /* a[0]==a[1] is legal */
+        int same = ((int)a[0] == (int)a[1]);
+        long r = ilx_raw3(ILX_CLASS_UNIX | 90 /* dup2 */, (long)a[0], (long)a[1], 0);
+        if (r >= 0 && !same) {
+            /* dup2 closes newfd first, then makes it a duplicate of oldfd --
+               and the /dev/full and abstract-socket identities have to follow
+               the descriptor. */
+            ilx_full_closed((int)a[1]);
+            if (was_full) ilx_full_register((int)a[1]);
+            ilx_net_closed((int)a[1]);
+            ilx_net_dup((int)a[0], (int)a[1]);
+        }
+        return r;
+    }
+    case LX_dup3: {
+        int was_full = ilx_full_is((int)a[0]);
+        long r = ilx_raw3(ILX_CLASS_UNIX | 90, (long)a[0], (long)a[1], 0);
+        if (r >= 0) {
+            ilx_full_closed((int)a[1]);
+            if (was_full) ilx_full_register((int)a[1]);
+            ilx_net_closed((int)a[1]);
+            ilx_net_dup((int)a[0], (int)a[1]);
+        }
+        return r;
+    }
+    case LX_pipe:
+    case LX_pipe2: {
+        /* NOT the raw syscall: Darwin's pipe (42) returned success without
+           writing the two descriptors, which silently wrecked the shell's fd
+           bookkeeping (close(0), dup2(0,1): EBADF).  libc knows the real ABI. */
+        int fds[2];
+        if (pipe(fds) != 0) return -(long)errno;
+        if (g_trace) {
+            tp("["); tdec(g_my_pid); tp("] pipe -> ["); tdec(fds[0]); tp(", ");
+            tdec(fds[1]); tp("]\n"); tflush();
+        }
+        if (nr == LX_pipe2 && (a[1] & 0x80000)) {          /* O_CLOEXEC */
+            ilx_raw3(ILX_CLASS_UNIX | 92 /* fcntl */, fds[0], 2 /* F_SETFD */, 1);
+            ilx_raw3(ILX_CLASS_UNIX | 92, fds[1], 2, 1);
+        }
+        if (nr == LX_pipe2 && (a[1] & 0x800)) {            /* O_NONBLOCK, Linux's bit */
+            for (int i = 0; i < 2; i++) {
+                long fl = ilx_raw3(ILX_CLASS_UNIX | 92, fds[i], 3 /* F_GETFL */, 0);
+                if (fl >= 0) ilx_raw3(ILX_CLASS_UNIX | 92, fds[i], 4 /* F_SETFL */, fl | O_NONBLOCK);
+            }
+        }
+        ((int *)(uintptr_t)a[0])[0] = fds[0];
+        ((int *)(uintptr_t)a[0])[1] = fds[1];
+        return 0;
+    }
+
+    case LX_readlinkat:
+        return ilx_fs_readlink_at((int)a[0], (const char *)(uintptr_t)a[1],
+                                  (void *)(uintptr_t)a[2], (size_t)a[3]);
+
+    case LX_time: {
+        /* Linux time(2) may be given NULL or a pointer to store into. */
+        long t = (long)time(NULL);
+        if (a[0]) *(int64_t *)(uintptr_t)a[0] = t;
+        return t;
+    }
+
+    /* ---- filesystem writes -------------------------------------------------
+       Everything here is a thin wrapper over libc: the trap handler runs with
+       Darwin's %gs restored, so libc is safe, and it already knows the Darwin
+       syscall ABI and struct layouts.  The only real work is translating the
+       guest path through the root and, where the two systems disagree, the
+       constants. */
+    case LX_mkdir:     { char h[2048]; int e = ilx_fs_path_nofollow(SP(0), h, sizeof h); if (e) return e;
+                         ilx_fs_case_create(h, sizeof h); return mkdir(h, (mode_t)a[1]) ? -(long)errno : 0; }
+    case LX_mkdirat:   { char h[2048]; int e = ilx_fs_path_at_ex((int)a[0], SP(1), h, sizeof h, 0); if (e) return e;
+                         ilx_fs_case_create(h, sizeof h); return mkdir(h, (mode_t)a[2]) ? -(long)errno : 0; }
+    case LX_rmdir:     { char h[2048]; int e = ilx_fs_path_nofollow(SP(0), h, sizeof h); if (e) return e;
+                         if (ilx_fs_case_exact(h) == 0) return -ILX_ENOENT;
+                         return rmdir(h) ? -(long)errno : 0; }
+    case LX_unlink:    { char h[2048]; int e = ilx_fs_path_nofollow(SP(0), h, sizeof h); if (e) return e;
+                         if (ilx_fs_case_exact(h) == 0) return -ILX_ENOENT;
+                         return unlink(h) ? -(long)errno : 0; }
+    case LX_unlinkat:  {
+        char h[2048];
+        /* The *at calls take a directory descriptor, and `rm -rf` really uses
+           it: it opens the directory once and then unlinks names against that
+           descriptor.  Resolving the name against the process's own directory
+           instead made every removal look for the file somewhere else -- which
+           is why rm reported "Directory not empty" for a directory it had just
+           emptied. */
+        int e = ilx_fs_path_at_ex((int)a[0], SP(1), h, sizeof h, 0);
+        if (e) return e;
+        /* Only the exact spelling may be removed (case-insensitive disk). */
+        if (ilx_fs_case_exact(h) == 0) return -ILX_ENOENT;
+        /* The third argument decides between removing a file and removing a
+           directory: AT_REMOVEDIR means rmdir.  Ignoring it made every `rm -rf`
+           of a directory fail with EPERM -- which is exactly where `dpkg -i`
+           stopped, cleaning up its unpack directory. */
+        if ((int)a[2] & 0x200 /* AT_REMOVEDIR */) return rmdir(h) ? -(long)errno : 0;
+        return unlink(h) ? -(long)errno : 0;
+    }
+    case LX_rename:    { char h1[2048], h2[2048]; int e1 = ilx_fs_path_nofollow(SP(0), h1, sizeof h1); if (e1) return e1;
+                         int e2 = ilx_fs_path_nofollow(SP(1), h2, sizeof h2); if (e2) return e2;
+                         ilx_fs_case_create(h2, sizeof h2);
+                         return rename(h1, h2) ? -(long)errno : 0; }
+    case 316: {   /* renameat2(dirfd1, path1, dirfd2, path2, flags) */
+        int rf = (int)a[4];
+        if (rf & 2 /* RENAME_EXCHANGE */) return -ILX_ENOSYS;
+        char h1[2048], h2[2048];
+        int e1 = ilx_fs_path_at_ex((int)a[0], SP(1), h1, sizeof h1, 0); if (e1) return e1;
+        int e2 = ilx_fs_path_at_ex((int)a[2], SP(3), h2, sizeof h2, 0); if (e2) return e2;
+        ilx_fs_case_create(h2, sizeof h2);
+        if ((rf & 1 /* RENAME_NOREPLACE */) && access(h2, F_OK) == 0) return -17 /* EEXIST */;
+        return rename(h1, h2) ? -(long)errno : 0;
+    }
+
+    case LX_renameat:  { char h1[2048], h2[2048]; int e1 = ilx_fs_path_at_ex((int)a[0], SP(1), h1, sizeof h1, 0); if (e1) return e1;
+                         int e2 = ilx_fs_path_at_ex((int)a[2], SP(3), h2, sizeof h2, 0); if (e2) return e2;
+                         ilx_fs_case_create(h2, sizeof h2);
+                         return rename(h1, h2) ? -(long)errno : 0; }
+    case LX_symlink:   { char h1[2048], h2[2048]; int e = ilx_fs_path_nofollow(SP(1), h2, sizeof h2); if (e) return e;
+                         ilx_fs_case_create(h2, sizeof h2);
+                         lx_symlink_target(h2, SP(0), h1, sizeof h1);
+                         return symlink(h1, h2) ? -(long)errno : 0; }
+    case LX_symlinkat: { char h1[2048], h2[2048]; int e = ilx_fs_path_at_ex((int)a[1], SP(2), h2, sizeof h2, 0); if (e) return e;
+                         ilx_fs_case_create(h2, sizeof h2);
+                         lx_symlink_target(h2, SP(0), h1, sizeof h1);
+                         return symlink(h1, h2) ? -(long)errno : 0; }
+    case LX_link:      { char h1[2048], h2[2048]; int e1 = ilx_fs_path_nofollow(SP(0), h1, sizeof h1); if (e1) return e1;
+                         int e2 = ilx_fs_path_nofollow(SP(1), h2, sizeof h2); if (e2) return e2;
+                         ilx_fs_case_create(h2, sizeof h2);
+                         return link(h1, h2) ? -(long)errno : 0; }
+    case LX_linkat: {
+        char h1[2048], h2[2048];
+        int flags = (int)a[4];
+        if ((flags & 0x1000 /* AT_EMPTY_PATH */) && (!SP(1) || !SP(1)[0])) {
+            if (fcntl((int)a[0], F_GETPATH, h1) < 0) return -(long)errno;
+        } else {
+            int e1 = ilx_fs_path_at_ex((int)a[0], SP(1), h1, sizeof h1,
+                                       (flags & 0x400 /* AT_SYMLINK_FOLLOW */) ? 1 : 0);
+            if (e1) return e1;
+        }
+        int e2 = ilx_fs_path_at_ex((int)a[2], SP(3), h2, sizeof h2, 0);
+        if (e2) return e2;
+        ilx_fs_case_create(h2, sizeof h2);
+        return link(h1, h2) ? -(long)errno : 0;
+    }
+    case LX_chmod:     { char h[2048]; if (ilx_fs_path(SP(0), h, sizeof h)) return -ILX_ENOENT; return chmod(h, (mode_t)a[1]) ? -(long)errno : 0; }
+    case LX_fchmod:    return fchmod((int)a[0], (mode_t)a[1]) ? -(long)errno : 0;
+    case LX_fchmodat:  { char h[2048]; if (ilx_fs_path_at((int)a[0], SP(1), h, sizeof h)) return -ILX_ENOENT; return chmod(h, (mode_t)a[2]) ? -(long)errno : 0; }
+    /*
+     * chown() succeeds and does nothing.
+     *
+     * The files are the Mac user's, and that is what protects them from a guest
+     * that thinks it is root; telling dpkg the truth ("Operation not permitted")
+     * only makes it refuse to install.  The fiction is consistent with the rest:
+     * stat reports owner 0, so after this the file looks exactly as the guest
+     * asked for.
+     */
+    case LX_chown:
+    case LX_lchown:
+    case LX_fchown:
+    case LX_fchownat:
+        return 0;
+    case LX_truncate:  { char h[2048]; if (ilx_fs_path(SP(0), h, sizeof h)) return -ILX_ENOENT; return truncate(h, (off_t)a[1]) ? -(long)errno : 0; }
+    case LX_ftruncate: return ftruncate((int)a[0], (off_t)a[1]) ? -(long)errno : 0;
+    case LX_fallocate: {
+        /* Linux fallocate.  Darwin's F_PREALLOCATE reserves the blocks without
+           moving the size, so plain mode follows it with ftruncate;
+           FALLOC_FL_KEEP_SIZE stops there.  PUNCH_HOLE zeroes the range (the
+           blocks are not released; 10.8 has no F_PUNCHHOLE). */
+        int fd = (int)a[0];
+        int mode = (int)a[1];
+        long long off = (long long)a[2], len = (long long)a[3];
+        if (off < 0 || len <= 0) return -ILX_EINVAL;
+        if (mode & ~0x03) return -95 /* EOPNOTSUPP */;
+        if (mode & 0x02) {                          /* FALLOC_FL_PUNCH_HOLE */
+            static char zeros[4096];
+            long long at = off, left = len;
+            while (left > 0) {
+                size_t n = left > (long long)sizeof zeros ? sizeof zeros : (size_t)left;
+                if (pwrite(fd, zeros, n, (off_t)at) != (ssize_t)n) return -(long)errno;
+                at += (long long)n; left -= (long long)n;
+            }
+            return 0;
+        }
+        fstore_t fs;
+        memset(&fs, 0, sizeof fs);
+        fs.fst_flags = F_ALLOCATECONTIG;
+        fs.fst_posmode = F_PEOFPOSMODE;
+        fs.fst_offset = 0;
+        fs.fst_length = (off_t)(off + len);
+        if (fcntl(fd, F_PREALLOCATE, &fs) != 0) {
+            fs.fst_flags = F_ALLOCATEALL;
+            if (fcntl(fd, F_PREALLOCATE, &fs) != 0) return -(long)errno;
+        }
+        if (!(mode & 0x01)) {                       /* FALLOC_FL_KEEP_SIZE */
+            struct stat st;
+            if (fstat(fd, &st) == 0 && (long long)st.st_size < off + len &&
+                ftruncate(fd, (off_t)(off + len)) != 0)
+                return -(long)errno;
+        }
+        return 0;
+    }
+    case LX_fsync:     return fsync((int)a[0]) ? -(long)errno : 0;
+    case LX_fdatasync: return fsync((int)a[0]) ? -(long)errno : 0;
+    case LX_syncfs: {
+        if (fcntl((int)a[0], F_GETFD) < 0) return -ILX_EBADF;
+        sync();
+        return 0;
+    }
+    case LX_umask:     return (long)umask((mode_t)a[0]);          /* Linux returns the old mask */
+
+    case LX_utimensat: {   /* (dirfd, path, struct timespec[2] {atime, mtime}, flags) */
+        struct timespec ts[2];
+        const int64_t *g = (const int64_t *)(uintptr_t)a[2];
+        if (g) {
+            ts[0].tv_sec = g[0]; ts[0].tv_nsec = g[1];
+            ts[1].tv_sec = g[2]; ts[1].tv_nsec = g[3];
+        }
+        /* utimensat() only reached macOS in 10.13, so go through utimes(). */
+        struct timeval tv[2];
+        struct timeval *tvp = NULL;
+        if (g) {
+            tv[0].tv_sec = ts[0].tv_sec; tv[0].tv_usec = (int)(ts[0].tv_nsec / 1000);
+            tv[1].tv_sec = ts[1].tv_sec; tv[1].tv_usec = (int)(ts[1].tv_nsec / 1000);
+            tvp = tv;
+        }
+        /*
+         * A NULL pathname means the descriptor itself (Linux: "if pathname is
+         * NULL, then fd refers to a file").  glibc compiles futimens() into
+         * exactly this call, and GNU tar uses it to give each file it has just
+         * written its archived mtime -- after opening and writing the file it
+         * still holds the descriptor, so the NULL form is the natural one.
+         * Treating NULL as a path made every extraction die with
+         * "tar: ./control: Cannot utime: No such file or directory" for a file
+         * that was plainly there (seen in ILX_TRACE as utimensat(3, NULL) = -2).
+         */
+        if (!SP(1))
+            return futimes((int)a[0], tvp) ? -(long)errno : 0;
+        /* Against the directory descriptor, not the process's own directory:
+           this is how tar restores the mtimes of what it has just unpacked --
+           it opens the destination once and names the entries against it. */
+        char h[2048];
+        int ue = ilx_fs_path_at_ex((int)a[0], SP(1), h, sizeof h,
+                                   (a[3] & 0x100 /* AT_SYMLINK_NOFOLLOW */) ? 0 : 1);
+        if (ue) return ue;
+        /*
+         * AT_SYMLINK_NOFOLLOW stamps the link itself.  dpkg unpacks a symlink
+         * as "libform.so.6.dpkg-new" and sets its times before the target it
+         * points at has been extracted; following the link then fails with
+         * ENOENT ("error setting timestamps of ...dpkg-new").  Darwin spells
+         * this lutimes().
+         */
+        if (a[3] & 0x100 /* AT_SYMLINK_NOFOLLOW */)
+            return lutimes(h, tvp) ? -(long)errno : 0;
+        return utimes(h, tvp) ? -(long)errno : 0;
+    }
+    case LX_utimes: {      /* (path, struct timeval[2]) */
+        char h[2048]; if (ilx_fs_path(SP(0), h, sizeof h)) return -ILX_ENOENT;
+        struct timeval tv[2];
+        const int64_t *g = (const int64_t *)(uintptr_t)a[1];
+        if (g) { tv[0].tv_sec = g[0]; tv[0].tv_usec = (int)g[1];
+                 tv[1].tv_sec = g[2]; tv[1].tv_usec = (int)g[3]; }
+        return utimes(h, g ? tv : NULL) ? -(long)errno : 0;
+    }
+    case LX_futimesat: {   /* (dirfd, path, struct timeval[2]) */
+        char h[2048];
+        int fe = ilx_fs_path_at((int)a[0], SP(1), h, sizeof h);
+        if (fe) return fe;
+        struct timeval tv[2];
+        const int64_t *g = (const int64_t *)(uintptr_t)a[2];
+        if (g) { tv[0].tv_sec = g[0]; tv[0].tv_usec = (int)g[1];
+                 tv[1].tv_sec = g[2]; tv[1].tv_usec = (int)g[3]; }
+        return utimes(h, g ? tv : NULL) ? -(long)errno : 0;
+    }
+
+    /* ---- time -------------------------------------------------------------- */
+    case LX_gettimeofday: {
+        struct timeval tv;
+        if (gettimeofday(&tv, NULL) != 0) return -(long)errno;
+        if (a[0]) { int64_t *o = (int64_t *)(uintptr_t)a[0]; o[0] = tv.tv_sec; o[1] = tv.tv_usec; }
+        if (a[1]) { int64_t *o = (int64_t *)(uintptr_t)a[1]; o[0] = 0; o[1] = 0; }
+        return 0;
+    }
+    case LX_clock_gettime: {
+        /* Linux clock ids: 0 REALTIME, 1 MONOTONIC, 2/3 process/thread CPU
+           time, 4 MONOTONIC_RAW, 6 BOOTTIME.  lx_clock_now() covers the first
+           two; the rest report the monotonic clock. */
+        int64_t sec, nsec;
+        if (lx_clock_now((int)a[0], &sec, &nsec) != 0) return -(long)errno;
+        int64_t *o = (int64_t *)(uintptr_t)a[1];
+        o[0] = sec; o[1] = nsec;
+        return 0;
+    }
+    case LX_clock_getres: {
+        int64_t *o = (int64_t *)(uintptr_t)a[1];
+        o[0] = 0; o[1] = 1;                    /* 1 ns */
+        return 0;
+    }
+    case LX_pause: {
+        /* Linux pause() sleeps until a signal is delivered and then returns
+           EINTR.  Darwin's pause() is the same mechanism, and the guest's
+           handlers are already installed on the Darwin side, so let it do the
+           waiting.  (It used to be ENOSYS, and a guest's `for(;;) pause()`
+           turned into a four-million-syscall busy loop.) */
+        pause();
+        return -4 /* EINTR */;
+    }
+
+    case LX_nanosleep: {
+        struct timespec req, rem;
+        const int64_t *g = (const int64_t *)(uintptr_t)a[0];
+        req.tv_sec = g[0]; req.tv_nsec = g[1];
+        int capped = sleep_cap_for_timer(&req);
+        if (nanosleep(&req, &rem) == 0) {
+            if (capped && ilx_posix_timer_next_ms() == 0) {
+                if (a[1]) { int64_t *o = (int64_t *)(uintptr_t)a[1]; o[0] = 0; o[1] = 0; }
+                return -4 /* EINTR: the timer signal is delivered at trap exit */;
+            }
+            return 0;
+        }
+        if (a[1]) { int64_t *o = (int64_t *)(uintptr_t)a[1]; o[0] = rem.tv_sec; o[1] = rem.tv_nsec; }
+        return -(long)errno;
+    }
+
+    /* ---- interval timers -------------------------------------------------
+       SIGALRM is 14 on both systems, so the alarm a guest sets with setitimer
+       is delivered by Darwin straight into the guest's handler.  Only the
+       struct differs: Linux timeval is {long, long}, Darwin's {long, int}.
+       Linux's alarm() is setitimer(ITIMER_REAL) in disguise. */
+    case LX_setitimer:
+    case LX_getitimer: {
+        const int64_t *in = (const int64_t *)(uintptr_t)a[1];
+        int64_t *out = (int64_t *)(uintptr_t)a[2];
+        struct { struct timeval iv, v; } d_in, d_out;
+        if (nr == LX_setitimer && in) {
+            d_in.iv.tv_sec  = in[0]; d_in.iv.tv_usec = (int)in[1];
+            d_in.v.tv_sec   = in[2]; d_in.v.tv_usec  = (int)in[3];
+        }
+        long r = ilx_raw3(ILX_CLASS_UNIX | (nr == LX_setitimer ? 83 : 86),
+                          (long)a[0], in ? (long)&d_in : 0, out ? (long)&d_out : 0);
+        if (r < 0) return r;
+        if (out) {
+            out[0] = d_out.iv.tv_sec; out[1] = (int64_t)d_out.iv.tv_usec;
+            out[2] = d_out.v.tv_sec;  out[3] = (int64_t)d_out.v.tv_usec;
+        }
+        return 0;
+    }
+    case LX_alarm: {
+        struct { struct timeval iv, v; } in, out;
+        in.iv.tv_sec = 0; in.iv.tv_usec = 0;
+        in.v.tv_sec  = (long)a[0]; in.v.tv_usec = 0;
+        long r = ilx_raw3(ILX_CLASS_UNIX | 83 /* setitimer */, 0 /* ITIMER_REAL */,
+                          (long)&in, (long)&out);
+        if (r < 0) return r;
+        return out.v.tv_sec + (out.v.tv_usec ? 1 : 0);   /* Linux rounds up */
+    }
+    case LX_clock_nanosleep: {
+        /* (clockid, flags, req, rem).  TIMER_ABSTIME is not optional: CPython
+           computes a deadline on CLOCK_MONOTONIC and passes it absolutely
+           (Modules/timemodule.c, pysleep).  Treating that deadline as a
+           duration asks to sleep for the machine's uptime, which is why
+           python's time.sleep() never returned.  clock_nanosleep also differs
+           from nanosleep in not using rem: POSIX leaves the remaining time to
+           the caller to recompute from the same absolute deadline. */
+        int clockid = (int)a[0];
+        int flags = (int)a[1];
+        if (flags & ~1 /* TIMER_ABSTIME */) return -22 /* EINVAL */;
+        const int64_t *g = (const int64_t *)(uintptr_t)a[2];
+        if (!g) return -ILX_EFAULT;
+        struct timespec req;
+        req.tv_sec = (time_t)g[0];
+        req.tv_nsec = (long)g[1];
+        if (flags & 1) {
+            int64_t sec, nsec;
+            if (lx_clock_now(clockid, &sec, &nsec) != 0) return -(long)errno;
+            int64_t ds = (int64_t)req.tv_sec - sec;
+            int64_t dn = (int64_t)req.tv_nsec - nsec;
+            if (dn < 0) { dn += 1000000000; ds--; }
+            if (ds < 0 || (ds == 0 && dn == 0)) return 0;   /* already expired */
+            req.tv_sec = (time_t)ds;
+            req.tv_nsec = (long)dn;
+        }
+        int capped = sleep_cap_for_timer(&req);
+        if (nanosleep(&req, NULL) == 0) {
+            if (capped && ilx_posix_timer_next_ms() == 0)
+                return -4 /* EINTR: the timer signal runs at trap exit */;
+            return 0;
+        }
+        return -(long)errno;
+    }
+
+    case LX_sched_yield: return sched_yield() ? -(long)errno : 0;
+    case LX_mincore: {
+        /* Linux reports one byte per page, bit 0 = resident; Darwin's mincore
+           has the same shape but takes char*.  */
+        size_t pages = ((size_t)a[1] + 4095) / 4096;
+        unsigned char *vec = (unsigned char *)(uintptr_t)a[2];
+        /*
+         * glibc probes the address space for free holes by mincore()ing it in
+         * 4 MB steps from the top down -- which on Linux stops almost
+         * immediately (the first unmapped byte makes the kernel return ENOMEM)
+         * but here has to walk millions of steps, each one a signal round trip
+         * through this handler.  That turned "grep one file" into a seven-minute
+         * scan.  Handing back ENOMEM for ranges this large is what Linux does
+         * whenever part of the range is unmapped, and it stops the scan at once.
+         */
+        if (a[1] > (1u << 20)) return -ILX_ENOMEM;
+        /* The *clamped* length must be what Darwin is told to fill: passing the
+           guest's original length let it write thousands of bytes past this
+           buffer, which smashed the trap handler's return address (the guest
+           then jumped into padding: rip in a run of nops, addr=0x28). */
+        char tmp[4096];
+        size_t n = pages > sizeof tmp ? sizeof tmp : pages;
+        if (n) {
+            if (mincore((void *)(uintptr_t)a[0], n * 4096, tmp) != 0) return -(long)errno;
+            for (size_t i = 0; i < n; i++) vec[i] = (unsigned char)(tmp[i] & 1);
+        }
+        for (size_t i = n; i < pages; i++) vec[i] = 1;   /* beyond what we asked: assume resident */
+        return 0;
+    }
+
+    case LX_creat: {   /* creat(path, mode) == open(path, O_CREAT|O_WRONLY|O_TRUNC) */
+        char h[2048];
+        if (ilx_fs_path(SP(0), h, sizeof h)) return -ILX_ENOENT;
+        ilx_fs_case_create(h, sizeof h);
+        int fd = open(h, O_CREAT | O_WRONLY | O_TRUNC, (mode_t)a[1]);
+        return fd < 0 ? -(long)errno : fd;
+    }
+    case LX_faccessat2:      /* the same call with flags; nothing here needs them */
+    case LX_faccessat: {
+        char h[2048];
+        if (ilx_fs_path_at((int)a[0], SP(1), h, sizeof h)) return -ILX_ENOENT;
+        return access(h, (int)a[2]) ? -(long)errno : 0;
+    }
+    case LX_fstatfs: {                 /* the same, on an open descriptor */
+        struct statfs ds;
+        if (fstatfs((int)a[0], &ds) != 0) return -(long)errno;
+        ilx_statfs_to_lx(&ds, (int64_t *)(uintptr_t)a[1]);
+        return 0;
+    }
+    case LX_setsid:    return setsid() < 0 ? -(long)errno : (long)ilx_raw0(ILX_CLASS_UNIX | 20);
+    case LX_getgroups: {   /* (size, list) */
+        gid_t g[64];
+        int n;
+        if (g_fngroups >= 0) {
+            n = g_fngroups;
+            for (int i = 0; i < n; i++) g[i] = (gid_t)g_fgroups[i];
+        } else {
+            n = getgroups(32, g);
+            if (n < 0) return -(long)errno;
+        }
+        if (a[0] == 0) return n;
+        if ((long)a[0] < n) return -ILX_EINVAL;
+        /* Linux gid_t is 4 bytes, same as Darwin */
+        memcpy((void *)(uintptr_t)a[1], g, (size_t)n * sizeof(gid_t));
+        return n;
+    }
+    case LX_getrusage: {   /* layouts match field for field; only maxrss units differ */
+        struct rusage ru;
+        if (getrusage((int)a[0], &ru) != 0) return -(long)errno;
+        ru.ru_maxrss /= 1024;                 /* Darwin reports bytes, Linux KiB */
+        memcpy((void *)(uintptr_t)a[1], &ru, sizeof ru);
+        return 0;
+    }
+    case LX_getrlimit: {
+        /* Linux struct rlimit64 { cur, max }; translate resource number. */
+        int dw_res = -1;
+        switch ((int)a[0]) {
+        case LX_RLIMIT_CPU:     dw_res = RLIMIT_CPU; break;
+        case LX_RLIMIT_FSIZE:   dw_res = RLIMIT_FSIZE; break;
+        case LX_RLIMIT_DATA:    dw_res = RLIMIT_DATA; break;
+        case LX_RLIMIT_STACK:   dw_res = RLIMIT_STACK; break;
+        case LX_RLIMIT_CORE:    dw_res = RLIMIT_CORE; break;
+        case LX_RLIMIT_RSS:     dw_res = RLIMIT_RSS; break;
+        case LX_RLIMIT_NPROC:   dw_res = RLIMIT_NPROC; break;
+        case LX_RLIMIT_NOFILE:  dw_res = RLIMIT_NOFILE; break;
+        case LX_RLIMIT_MEMLOCK: dw_res = RLIMIT_MEMLOCK; break;
+        case LX_RLIMIT_AS:      dw_res = RLIMIT_AS; break;
+        }
+        struct rlimit rl;
+        if (dw_res < 0 || getrlimit(dw_res, &rl) != 0)
+            { rl.rlim_cur = rl.rlim_max = RLIM_INFINITY; }
+        uint64_t *o = (uint64_t *)(uintptr_t)a[1];
+        o[0] = rl.rlim_cur; o[1] = rl.rlim_max;
+        return 0;
+    }
+    case LX_setrlimit: return 0;              /* accept, nothing to enforce */
+
+    /* ---- the small container surface ------------------------------------
+       Calls a normal container answers but an emulator is tempted to leave
+       ENOSYS.  busybox mkfifo/mknod, sync, nice, ionice, chroot and gdb's
+       disable-randomization all failed on these.  The Linux semantics are the
+       ones iSH implements (its fs.c/time.c/resource.c), adapted to the real
+       Darwin process underneath. */
+    case LX_times: {
+        /* struct tms is four clock_t (8 bytes each on x86_64); USER_HZ = 100,
+           Darwin's rusage is in microseconds. */
+        long *o = (long *)(uintptr_t)a[0];
+        if (o) {
+            struct rusage ru, cu;
+            if (getrusage(RUSAGE_SELF, &ru) != 0) memset(&ru, 0, sizeof ru);
+            if (getrusage(RUSAGE_CHILDREN, &cu) != 0) memset(&cu, 0, sizeof cu);
+            o[0] = ru.ru_utime.tv_sec * 100 + ru.ru_utime.tv_usec / 10000;
+            o[1] = ru.ru_stime.tv_sec * 100 + ru.ru_stime.tv_usec / 10000;
+            o[2] = cu.ru_utime.tv_sec * 100 + cu.ru_utime.tv_usec / 10000;
+            o[3] = cu.ru_stime.tv_sec * 100 + cu.ru_stime.tv_usec / 10000;
+        }
+        int64_t sec, nsec;
+        lx_clock_now(1 /* CLOCK_MONOTONIC */, &sec, &nsec);
+        return (long)(sec * 100 + nsec / 10000000);
+    }
+    case LX_utime: {
+        char h[2048];
+        if (ilx_fs_path(SP(0), h, sizeof h)) return -ILX_ENOENT;
+        const int64_t *u = (const int64_t *)(uintptr_t)a[1];
+        struct timeval tv[2];
+        if (u) {
+            tv[0].tv_sec = u[0]; tv[0].tv_usec = 0;
+            tv[1].tv_sec = u[1]; tv[1].tv_usec = 0;
+        }
+        return utimes(h, u ? tv : NULL) ? -(long)errno : 0;
+    }
+    case LX_personality: {
+        /* The kernel's argument is a 32-bit unsigned int; callers pass the
+           query as either 0xffffffff or sign-extended -1, so truncate. */
+        uint32_t p = (uint32_t)a[0];
+        if (p == 0xffffffffU) return (long)g_persona;
+        if ((p & 0xff) != 0 /* PER_LINUX */) return -ILX_EINVAL;
+        unsigned long old = g_persona;
+        /* ADDR_NO_RANDOMIZE cannot be cleared once set; the rest is remembered
+           so a query returns what the caller asked for.  gdb sets this to turn
+           ASLR off and warns when the call is missing. */
+        g_persona = (old & 0x40000UL) | ((unsigned long)p & ~0xffUL);
+        return (long)old;
+    }
+    case LX_getpriority: {
+        int which = (int)a[0];
+        if (which < 0 || which > 2) return -ILX_EINVAL;
+        /* Use the real process nice value: it must survive exec (busybox
+           `nice -n 5 prog` sets it and execs) and be seen by children, which a
+           runtime-global could not do.  Raw Linux semantics: 20 - nice. */
+        errno = 0;
+        int p = getpriority(which == 0 ? PRIO_PROCESS :
+                            which == 1 ? PRIO_PGRP : PRIO_USER, (id_t)a[1]);
+        if (p == -1 && errno) return -(long)errno;
+        return 20 - p;
+    }
+    case LX_setpriority: {
+        int which = (int)a[0], prio = (int)a[2];
+        if (which < 0 || which > 2) return -ILX_EINVAL;
+        if (prio < -20) prio = -20;
+        if (prio > 19) prio = 19;
+        if (setpriority(which == 0 ? PRIO_PROCESS :
+                        which == 1 ? PRIO_PGRP : PRIO_USER, (id_t)a[1], prio) != 0)
+            return -(long)errno;
+        return 0;
+    }
+    case LX_sched_setaffinity: return 0;
+    case LX_sched_setparam:    return 0;
+    case LX_sched_setscheduler: return 0;
+    case LX_sched_getscheduler: return 0;              /* SCHED_OTHER */
+    case LX_sched_getparam: {
+        int *o = (int *)(uintptr_t)a[1];
+        if (o) *o = 0;
+        return 0;
+    }
+    case LX_sched_get_priority_max:
+    case LX_sched_get_priority_min:
+        if ((int)a[0] == 1 || (int)a[0] == 2)          /* SCHED_FIFO / RR */
+            return (nr == LX_sched_get_priority_max) ? 99 : 1;
+        return 0;
+    case LX_sched_rr_get_interval: {
+        int64_t *o = (int64_t *)(uintptr_t)a[1];
+        if (o) { o[0] = 0; o[1] = 0; }
+        return 0;
+    }
+    case LX_capget: {
+        uint32_t *hdr = (uint32_t *)(uintptr_t)a[0];
+        uint32_t *data = (uint32_t *)(uintptr_t)a[1];
+        if (!hdr) return -ILX_EFAULT;
+        /* _LINUX_CAPABILITY_VERSION_3 / V2 / V1.  Unknown versions are answered
+           with the preferred one and EINVAL, as Linux does. */
+        if (hdr[0] != 0x20080522 && hdr[0] != 0x20071026 && hdr[0] != 0x19980330) {
+            hdr[0] = 0x20080522;
+            return -ILX_EINVAL;
+        }
+        if (data) {
+            int n = (hdr[0] == 0x20080522) ? 2 : 1;
+            for (int i = 0; i < n * 3; i++) data[i] = 0;
+        }
+        return 0;
+    }
+    case LX_capset: return 0;                   /* nothing here is privileged */
+    case LX_sethostname:
+    case LX_setdomainname:
+    case LX_settimeofday:
+    case LX_clock_settime:
+    case LX_chroot:
+    case LX_mount:
+    case LX_umount2:
+        return -ILX_EPERM;
+    case LX_sync:
+        sync();
+        return 0;
+    case LX_mlock: case LX_mlock2: case LX_munlock:
+    case LX_mlockall: case LX_munlockall:
+        return 0;                               /* pages are already resident */
+    case LX_get_robust_list: {
+        uint64_t *head = (uint64_t *)(uintptr_t)a[1];
+        uint64_t *len = (uint64_t *)(uintptr_t)a[2];
+        if (head) *head = g_robust_list;
+        if (len) *len = 24;                     /* robust_list_head, x86_64 */
+        return 0;
+    }
+    case LX_ioprio_set: return 0;
+    case LX_ioprio_get: return 0;               /* IOPRIO_CLASS_NONE */
+    case LX_syslog: return -ILX_EPERM;          /* dmesg is restricted */
+    case LX_getcpu: {
+        uint32_t *cpu = (uint32_t *)(uintptr_t)a[0];
+        uint32_t *node = (uint32_t *)(uintptr_t)a[1];
+        if (cpu) *cpu = 0;
+        if (node) *node = 0;
+        return 0;
+    }
+    case LX_reboot: {
+        if ((int)a[0] != 0xfee1dead || ((int)a[1] != 672274793 &&
+            (int)a[1] != 85072278 && (int)a[1] != 369367448 &&
+            (int)a[1] != 537993216)) return -ILX_EINVAL;
+        if ((unsigned)a[2] == 0 || (unsigned)a[2] == 0x89abcdef) return 0;
+        return -ILX_EPERM;                      /* CAD on/off only */
+    }
+    case LX_mknod:
+    case LX_mknodat: {
+        int mndirfd = (nr == LX_mknodat) ? (int)a[0] : -100;
+        const char *mnp = (const char *)(uintptr_t)(nr == LX_mknodat ? a[1] : a[0]);
+        uint32_t mnmode = (uint32_t)(nr == LX_mknodat ? a[2] : a[1]);
+        char h[2048];
+        int me = ilx_fs_path_at_ex(mndirfd, mnp, h, sizeof h, 0);
+        if (me) return me;
+        ilx_fs_case_create(h, sizeof h);
+        switch (mnmode & 0170000) {
+        case 0010000:                           /* FIFO */
+            return mkfifo(h, mnmode & 07777) ? -(long)errno : 0;
+        case 0100000: {                         /* regular file */
+            int fd = open(h, O_CREAT | O_EXCL | O_WRONLY, mnmode & 07777);
+            if (fd < 0) return -(long)errno;
+            close(fd);
+            return 0;
+        }
+        case 0140000:                           /* socket node */
+            return mknod(h, (mode_t)mnmode, 0) ? -(long)errno : 0;
+        default:
+            /* Character/block nodes need real privilege, and Darwin's dev_t is
+               not Linux's numbering; an unprivileged container answers EPERM. */
+            return -ILX_EPERM;
+        }
+    }
+
+    /* POSIX timers (src/posixtimer.c): threadless deadlines, signalled at the
+       next trap exit; the waits below are capped to the nearest one. */
+    case LX_timer_create:     return ilx_timer_create(a);
+    case LX_timer_settime:    return ilx_timer_settime(a);
+    case LX_timer_gettime:    return ilx_timer_gettime(a);
+    case LX_timer_getoverrun: return ilx_timer_getoverrun(a);
+    case LX_timer_delete:     return ilx_timer_delete(a);
+
+    /* ---- signals ---------------------------------------------------------
+       The guest's alt stack is its own (sig.c keeps it); Darwin's is used for
+       our handlers only, never for the guest's, so the two cannot collide. */
+    case LX_sigaltstack:   return ilx_sig_altstack(a, uc ? uc->uc_mcontext->__ss.__rsp : 0);
+    case LX_kill:
+        /* A traced process stopping itself with SIGSTOP (raise(SIGSTOP) after
+           TRACEME) is the classic tracer handshake.  Darwin would stop the
+           process in the kernel, where the ptrace channel cannot report it;
+           make it a synthetic stop instead (ptrace.c). */
+        if (ilx_ptrace_traced() && (int)a[1] == 19 /*SIGSTOP*/ &&
+            (int)a[0] == (int)ilx_raw0(ILX_CLASS_UNIX | 20 /*getpid*/))
+            return ilx_ptrace_stop(uc, 3 /*R_SIGNAL*/, 19, 0);
+        return ilx_sig_kill(a, 0);
+    case LX_tgkill: {
+        if (g_trace) {
+            tp("["); tdec(g_my_pid); tp("] tgkill("); tdec((long)a[0]); tp(",");
+            tdec((long)a[1]); tp(","); tdec((long)a[2]); tp(")\n"); tflush();
+        }
+        if (ilx_ptrace_traced() && (int)a[2] == 19 /*SIGSTOP*/) {
+            long me = ilx_raw0(ILX_CLASS_UNIX | 20);
+            if ((int)a[0] == (int)me || (int)a[1] == (int)me)
+                return ilx_ptrace_stop(uc, 3 /*R_SIGNAL*/, 19, 0);
+        }
+        /* A signal to one thread of this process is pthread_kill; anything else
+           is a real kill. */
+        int tid = (int)a[1];
+        int d = ilx_sig_lx_to_darwin((int)a[2]);
+        if (d && tid != (int)getpid() && ilx_thread_owns_tid(tid)) {
+            ilx_sig_mark_thread_directed((int)a[2]);
+            return ilx_thread_kill(tid, d);
+        }
+        return ilx_sig_kill(a, 1);
+    }
+    case LX_tkill: {   /* tkill(tid, sig): the same, with the process implied */
+        int tid = (int)a[0];
+        int d = ilx_sig_lx_to_darwin((int)a[1]);
+        if (d && tid != (int)getpid() && ilx_thread_owns_tid(tid)) {
+            ilx_sig_mark_thread_directed((int)a[1]);
+            return ilx_thread_kill(tid, d);
+        }
+        uint64_t ka[3] = { (uint64_t)tid, (uint64_t)tid, a[1] };
+        return ilx_sig_kill(ka, 1);
+    }
+    case LX_rt_sigpending: return ilx_sig_pending(a);
+    case LX_rt_sigtimedwait: return ilx_sig_timedwait(a);
+    case LX_rt_sigreturn:
+        /* The guest handler `ret`ed into its restorer, whose `syscall` we
+           rewrote into int3.  ilx_sig_return() has put the interrupted context
+           back into the ucontext; the caller's per-trap flag tells ilx_trap
+           not to overwrite it with the syscall's return value.  (A global
+           flag here was reset by other threads' traps and corrupted
+           concurrent Go signals.) */
+        *ctx_rewritten = 1;
+        return ilx_sig_return(uc) == 0 ? 0 : -ILX_EINVAL;
+
+    case LX_getdents: {   /* pre-64-bit dirent: no d_type field */
+        unsigned char tmp[8192];
+        long got = ilx_fs_getdents64((int)a[0], tmp, sizeof tmp);
+        if (got < 0) return got;
+        unsigned char *out = (unsigned char *)(uintptr_t)a[1];
+        size_t used = 0;
+        for (long off = 0; off + 19 <= got; ) {
+            uint64_t ino = *(uint64_t *)(tmp + off);
+            uint16_t reclen = *(uint16_t *)(tmp + off + 16);
+            const char *name = (const char *)(tmp + off + 19);
+            if (!reclen || off + reclen > got) break;
+            size_t nl = strnlen(name, reclen - 19);
+            size_t need = (19 + nl + 1 + 7) & ~7UL;      /* header + name, aligned */
+            unsigned char *e = out + used;
+            *(uint64_t *)(e + 0) = ino;
+            *(int64_t  *)(e + 8) = (int64_t)(used + need);
+            *(uint16_t *)(e + 16) = (uint16_t)need;
+            memcpy(e + 18, name, nl); e[18 + nl] = 0;
+            memset(e + 19 + nl, 0, need - (19 + nl));
+            used += need; off += reclen;
+        }
+        return (long)used;
+    }
+
+    /* ---- extended attributes ----------------------------------------------
+       macOS's Darwin layer has no Linux-style xattr interface we can borrow
+       cheaply, but returning ENOSYS makes glibc *and* ls -l treat it as an error
+       (ls asks with llistxattr to decide whether to print '@').  A filesystem
+       without xattrs answers "empty list" / ENODATA, which is what we do. */
+    case LX_listxattr: case LX_llistxattr: case LX_flistxattr:
+        return 0;                                   /* no attributes */
+    case LX_getxattr: case LX_lgetxattr: case LX_fgetxattr: {
+        /* (path|fd, name, value, size) */
+        size_t idx = (nr == LX_fgetxattr) ? 1 : 1;
+        (void)idx;
+        return -61;                                 /* ENODATA */
+    }
+    case LX_setxattr: case LX_lsetxattr: case LX_fsetxattr:
+    case LX_removexattr: case LX_lremovexattr: case LX_fremovexattr:
+        return -45;                                 /* EOPNOTSUPP */
+
+    case LX_chdir: {   /* fts/find walk a tree by chdir()ing into each directory */
+        const char *p = SP(0);
+        /* A synthetic /proc directory has no host counterpart to chdir into: the
+           guest is left in a materialized (empty) tree and its own view of the
+           directory is remembered instead, so that relative paths -- `top` reads
+           ./stat, ./meminfo, ... after chdir("/proc") -- are joined back onto
+           /proc and reach the synthesizer.  See ilx_fs_set_proc_cwd(). */
+        if (p && p[0] == '/' && ilx_proc_match(p)) {
+            long fd = ilx_proc_open(p, 0200000 /* O_DIRECTORY */, 0);
+            if (fd >= 0) {
+                int r = fchdir((int)fd);
+                ilx_fs_set_proc_cwd(p);
+                ilx_fs_set_proc_cwd_fd((int)fd);
+                return r ? -(long)errno : 0;
+            }
+            if (fd != -2) return fd;
+        }
+        char h[2048];
+        if (ilx_fs_path(p, h, sizeof h)) return -ILX_ENOENT;
+        ilx_fs_set_proc_cwd(NULL);
+        return chdir(h) ? -(long)errno : 0;
+    }
+    case LX_fchdir:    /* guest fds are host fds, so this maps straight onto libc */
+        ilx_fs_set_proc_cwd(NULL);
+        return fchdir((int)a[0]) ? -(long)errno : 0;
+
+    case LX_arch_prctl:
+        /* This is where Linux TLS is born.  The guest built its thread pointer
+           and asks for it to become the %fs base; since the loader rewrote every
+           %fs prefix to %gs, pointing the gs base at that same address makes all
+           of the guest's TLS accesses work.  The trap handler swaps %gs back to
+           the Darwin TCB around its own work (see ilx_trap). */
+        if (a[0] == ARCH_SET_FS) {
+            /* Record it, but do NOT switch %gs here: the rest of this handler
+               still calls libc (dispatch, tracing, the signal delivery check),
+               and with the guest's thread pointer installed those calls read
+               Darwin's TCB out of guest memory -- a lock pointer of 0x10 and a
+               fault inside OSSpinLockLock.  The trap epilogue installs it on
+               the way back to the guest, which is soon enough (and is what a
+               real kernel does). */
+            ilx_guest_tp = a[1];
+            ilx_thread_set_main_tp(a[1]);
+            if (g_verbose) { ilx_rt_puts("[ilx] arch_prctl(SET_FS, "); ilx_rt_hex(a[1]); ilx_rt_puts(") recorded\n"); }
+            return 0;
+        }
+        if (a[0] == ARCH_GET_FS) { if (a[1]) *(uint64_t *)(uintptr_t)a[1] = ilx_guest_tp; return 0; }
+        if (a[0] == ARCH_SET_GS) return 0;              /* guest %gs is unused */
+        if (a[0] == ARCH_GET_GS) { if (a[1]) *(uint64_t *)(uintptr_t)a[1] = 0; return 0; }
+        return -ILX_EINVAL;
+
+    case LX_set_tid_address:
+        /* glibc hands us the word to clear when this thread exits; a
+           pthread_join on the main thread waits for exactly that. */
+        ilx_thread_set_clear_tid((int *)(uintptr_t)a[0]);
+        return ilx_thread_tid_of_self();
+    case LX_set_robust_list:  g_robust_list = a[0]; return 0;
+    /* Real Darwin pids: the guest now forks, so "always 1" would confuse sh. */
+    case LX_getpid:           return ilx_raw0(ILX_CLASS_UNIX | 20 /* getpid */);
+    case LX_gettid:           return ilx_thread_tid_of_self();
+    case LX_getppid:          return ilx_raw0(ILX_CLASS_UNIX | 39 /* getppid */);
+    /* Job control: the guest's processes are real processes with real process
+       groups, so these are the real calls -- a shell that puts a job in its own
+       group and hands it the terminal only works if the groups actually move. */
+    case LX_getpgrp:          return (long)getpgrp();
+    case LX_getpgid:          { pid_t r = getpgid((pid_t)a[0]); return r < 0 ? -(long)errno : (long)r; }
+    case LX_getsid:           { pid_t r = getsid((pid_t)a[0]); return r < 0 ? -(long)errno : (long)r; }
+    case LX_setpgid:          { int r = setpgid((pid_t)a[0], (pid_t)a[1]); return r < 0 ? -(long)errno : 0; }
+    case LX_setuid:  g_fuid = g_feuid = g_fsuid = (uint32_t)a[0]; return 0;
+    case LX_setgid:  g_fgid = g_fegid = g_fsgid = (uint32_t)a[0]; return 0;
+    case LX_setgroups: {                        /* apt's sandbox calls this first */
+        uint32_t n = (uint32_t)a[0];
+        const uint32_t *g = (const uint32_t *)(uintptr_t)a[1];
+        if (n > 64) n = 64;
+        for (uint32_t i = 0; i < n; i++) g_fgroups[i] = g ? g[i] : 0;
+        g_fngroups = (int)n;
+        return 0;
+    }
+    case LX_rseq:             return -ILX_ENOSYS;   /* glibc copes without it */
+
+    case LX_sysinfo: return ilx_sysinfo((void *)(uintptr_t)a[0]);
+    case LX_flock:   return ilx_fs_flock((int)a[0], (int)a[1]);
+
+    /* ---- the rest of the uid/gid family --------------------------------
+       The recorded values are what getuid() & co. report afterwards, so a
+       program that drops privileges and then checks (apt's sandbox does) sees
+       the drop it asked for.  setfsuid/setfsgid return the previous value
+       without changing anything: "am I root?" is written as
+       `r = setfsuid(0); setfsuid(r); if (r == 0) ...` and htop asks that way. */
+    case LX_setfsuid: return (long)g_fuid;
+    case LX_setfsgid: return (long)g_fgid;
+    case LX_setresuid:
+        if ((int32_t)a[0] != -1) g_fuid  = (uint32_t)a[0];
+        if ((int32_t)a[1] != -1) g_feuid = (uint32_t)a[1];
+        if ((int32_t)a[2] != -1) g_fsuid = (uint32_t)a[2];
+        return 0;
+    case LX_setresgid:
+        if ((int32_t)a[0] != -1) g_fgid  = (uint32_t)a[0];
+        if ((int32_t)a[1] != -1) g_fegid = (uint32_t)a[1];
+        if ((int32_t)a[2] != -1) g_fsgid = (uint32_t)a[2];
+        return 0;
+    case LX_setreuid:
+        if ((int32_t)a[0] != -1) g_fuid  = (uint32_t)a[0];
+        if ((int32_t)a[1] != -1) g_feuid = (uint32_t)a[1];
+        return 0;
+    case LX_setregid:
+        if ((int32_t)a[0] != -1) g_fgid  = (uint32_t)a[0];
+        if ((int32_t)a[1] != -1) g_fegid = (uint32_t)a[1];
+        return 0;
+    case LX_getresuid:
+        if (a[0]) *(uint32_t *)(uintptr_t)a[0] = g_fuid;
+        if (a[1]) *(uint32_t *)(uintptr_t)a[1] = g_feuid;
+        if (a[2]) *(uint32_t *)(uintptr_t)a[2] = g_fsuid;
+        return 0;
+    case LX_getresgid:
+        if (a[0]) *(uint32_t *)(uintptr_t)a[0] = g_fgid;
+        if (a[1]) *(uint32_t *)(uintptr_t)a[1] = g_fegid;
+        if (a[2]) *(uint32_t *)(uintptr_t)a[2] = g_fsgid;
+        return 0;
+
+    /* ---- event loops (src/epoll.c) ---- */
+    case LX_epoll_create:  return ilx_epoll_create(0);
+    case LX_epoll_create1: return ilx_epoll_create((int)a[0]);
+    case LX_epoll_ctl:     return ilx_epoll_ctl((int)a[0], (int)a[1], (int)a[2],
+                                                (const void *)(uintptr_t)a[3]);
+    case LX_epoll_wait:    return ilx_epoll_wait((int)a[0], (void *)(uintptr_t)a[1],
+                                                 (int)a[2], (int)a[3], NULL);
+    case LX_epoll_pwait:   return ilx_epoll_wait((int)a[0], (void *)(uintptr_t)a[1],
+                                                 (int)a[2], (int)a[3], NULL);
+    case LX_epoll_pwait2: {
+        int timeout_ms = -1;
+        const int64_t *ts = (const int64_t *)(uintptr_t)a[3];
+        if (ts) {
+            if (ts[0] < 0 || ts[1] < 0 || ts[1] >= 1000000000LL) return -ILX_EINVAL;
+            int64_t ms = ts[0] * 1000 + (ts[1] + 999999) / 1000000;
+            timeout_ms = ms > 2147483647LL ? 2147483647 : (int)ms;
+        }
+        return ilx_epoll_wait((int)a[0], (void *)(uintptr_t)a[1], (int)a[2], timeout_ms, NULL);
+    }
+    case LX_eventfd:       return ilx_eventfd_create((unsigned)a[0], 0);
+    case LX_eventfd2:      return ilx_eventfd_create((unsigned)a[0], (int)a[1]);
+
+    /* timerfd: a deadline in a table; poll/select cap their waits to it. */
+    case LX_timerfd_create:  return ilx_timerfd_create((int)a[0], (int)a[1]);
+    case LX_timerfd_settime: return ilx_timerfd_settime((int)a[0], (int)a[1],
+                                    (const int64_t *)(uintptr_t)a[2],
+                                    (int64_t *)(uintptr_t)a[3]);
+    case LX_timerfd_gettime: return ilx_timerfd_gettime((int)a[0], (int64_t *)(uintptr_t)a[1]);
+
+    /* signalfd: blocked signals the guest wants to read() as records */
+    case LX_signalfd:  return ilx_signalfd((int)a[0], (const uint64_t *)(uintptr_t)a[1], 0);
+    case LX_signalfd4: return ilx_signalfd((int)a[0], (const uint64_t *)(uintptr_t)a[1], (int)a[3]);
+
+    /* ---- data movement and hints -----------------------------------------
+       sendfile: what cp, tar and every file-serving program uses to avoid a
+       bounce through user space.  Darwin has one, but with a different
+       signature and a header/trailer structure we have no use for, so this is
+       a straight read/write loop -- correct, and the kernel still does the
+       copy in big chunks. */
+    case LX_sendfile: {
+        int out = (int)a[0], in = (int)a[1];
+        int64_t *offp = (int64_t *)(uintptr_t)a[2];
+        size_t left = (size_t)a[3];
+        static char buf[256 * 1024];
+        long total = 0;
+        while (left > 0) {
+            size_t want = left < sizeof buf ? left : sizeof buf;
+            long n = offp ? ilx_raw4(ILX_CLASS_UNIX | 153 /* pread */, in,
+                                     (long)(uintptr_t)buf, (long)want, *offp)
+                          : ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, in, (long)(uintptr_t)buf, (long)want);
+            if (n < 0) return total ? total : n;
+            if (n == 0) break;
+            long w = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, out, (long)(uintptr_t)buf, n);
+            if (w < 0) return total ? total : w;
+            total += w;
+            left -= (size_t)w;
+            if (offp) *offp += w;
+            if (w < n) break;
+        }
+        return total;
+    }
+    case LX_splice: {
+        /* splice(fd_in, off_in, fd_out, off_out, len, flags) */
+        int in = (int)a[0], out = (int)a[2];
+        int64_t *off_in  = (int64_t *)(uintptr_t)a[1];
+        int64_t *off_out = (int64_t *)(uintptr_t)a[3];
+        size_t left = (size_t)a[4];
+        size_t total = 0;
+        static unsigned char spbuf[65536];
+        while (left > 0) {
+            size_t chunk = left > sizeof spbuf ? sizeof spbuf : left;
+            ssize_t r = off_in ? pread(in, spbuf, chunk, (off_t)*off_in)
+                               : read(in, spbuf, chunk);
+            if (r < 0) return total ? (long)total : -(long)errno;
+            if (r == 0) break;
+            size_t off = 0;
+            while (off < (size_t)r) {
+                ssize_t w = off_out ? pwrite(out, spbuf + off, (size_t)r - off, (off_t)(*off_out))
+                                    : write(out, spbuf + off, (size_t)r - off);
+                if (w < 0) return total ? (long)total : -(long)errno;
+                if (off_out) *off_out += w;
+                off += (size_t)w;
+            }
+            if (off_in) *off_in += r;
+            total += (size_t)r;
+            left -= (size_t)r;
+            if ((size_t)r < chunk) break;
+        }
+        return (long)total;
+    }
+
+    case LX_tee: {
+        /* tee(fd_in, fd_out, len, flags) -- minimal pipe/fd duplication copy. */
+        int in = (int)a[0], out = (int)a[1];
+        size_t want = (size_t)a[2];
+        if (want == 0) return 0;
+        if (want > 65536) want = 65536;
+        static unsigned char tbuf[65536];
+        ssize_t r = read(in, tbuf, want);
+        if (r <= 0) return r < 0 ? -(long)errno : 0;
+        ssize_t w = write(out, tbuf, (size_t)r);
+        return w < 0 ? -(long)errno : (long)w;
+    }
+
+    case LX_shmget: return ilx_shmget((int)a[0], (size_t)a[1], (int)a[2]);
+    case LX_shmat:  return ilx_shmat((int)a[0], (const void *)(uintptr_t)a[1], (int)a[2]);
+    case LX_shmdt:  return ilx_shmdt((const void *)(uintptr_t)a[0]);
+    case LX_shmctl: return ilx_shmctl((int)a[0], (int)a[1], (void *)(uintptr_t)a[2]);
+
+    case LX_fadvise64: case LX_readahead: return 0;   /* hints, not requirements */
+
+    /* sigsuspend: install the mask and wait for a signal.  Darwin's sigsuspend
+       does exactly that -- our handler runs (nested, so it is queued), the call
+       returns EINTR, and the queued signal is delivered on the way back out to
+       the guest, which is what Linux does too. */
+    case LX_rt_sigsuspend: {
+        if (a[1] != 8) return -ILX_EINVAL;
+        uint64_t my_rsp = uc ? uc->uc_mcontext->__ss.__rsp : 0;
+        uint64_t lxmask = *(const uint64_t *)(uintptr_t)a[0];
+        uint64_t saved = ilx_sig_blocked_for(my_rsp);
+
+        /* A signal that arrived earlier is already queued here, and Darwin's
+           sigsuspend would have nothing left to wait for -- it would block
+           forever (measured: the trace shows "arrived in trap -> queued" before
+           the sigsuspend trap and then nothing).  Linux runs the handler in
+           that case, so arrange for the pending ones to be delivered on the way
+           out even though the caller's mask will be back in place by then. */
+        if (ilx_sig_has_pending(lxmask)) {
+            ilx_sig_force_pending(~lxmask);
+            return -4;                   /* EINTR: the handler runs at trap exit */
+        }
+        ilx_sig_set_blocked_for(my_rsp, lxmask);
+        sigset_t dw;
+        sigemptyset(&dw);
+        for (int i = 1; i <= 31; i++) {
+            int d = ilx_sig_lx_to_darwin(i);
+            if (d > 0 && (lxmask & (1ULL << (i - 1)))) sigaddset(&dw, d);
+        }
+        long r = ilx_raw3(ILX_CLASS_UNIX | 111 /* sigsuspend */, (long)(uintptr_t)&dw, 0, 0);
+        ilx_sig_set_blocked_for(my_rsp, saved);
+        /* Forced are the ones the *temporary* mask left unblocked -- that is
+           what Linux would have delivered while sigsuspend was running.  Using
+           the saved mask here (as the first version did) forces everything
+           *except* the signal we are waiting for. */
+        ilx_sig_force_pending(~lxmask);
+        (void)r;
+        return -4;                       /* EINTR, always: a signal ended the wait */
+    }
+
+    case LX_prlimit64: {
+        /* prlimit64(pid, resource, new_limit, old_limit) */
+        struct { uint64_t cur, max; } *old = (void *)(uintptr_t)a[3];
+        if (old) {
+            int res = (int)a[1];
+            if (res == LX_RLIMIT_STACK) { old->cur = old->max = 8u << 20; }
+            else if (res == LX_RLIMIT_NOFILE) {
+                struct rlimit rl;
+                if (getrlimit(RLIMIT_NOFILE, &rl) == 0 && rl.rlim_cur > 0 && rl.rlim_cur < 1048576) {
+                    old->cur = rl.rlim_cur;
+                    old->max = (rl.rlim_max == RLIM_INFINITY || rl.rlim_max > 1048576) ? 1048576 : rl.rlim_max;
+                } else {
+                    old->cur = 1024; old->max = 4096;
+                }
+            }
+            else { old->cur = old->max = ~0ULL; }
+        }
+        return 0;
+    }
+
+    /* rt_sigaction(signum, act, oldact, sigsetsize) -- the size is arg 4, not
+       arg 3.  Checking the wrong one made every probe fail with EINVAL, which
+       left the guest with a NULL handler it later called through (crash at
+       rip=0x4a9367, addr=0xd78). */
+    case LX_rt_sigaction:   return ilx_sig_sigaction(a, uc ? uc->uc_mcontext->__ss.__rsp : 0);
+    case LX_rt_sigprocmask: return ilx_sig_procmask(a, uc ? uc->uc_mcontext->__ss.__rsp : 0);
+
+    /* ---- sockets (src/net.c) ---- */
+    case LX_socket:     return ilx_net_socket((int)a[0], (int)a[1], (int)a[2]);
+    case LX_socketpair: return ilx_net_socketpair((int)a[0], (int)a[1], (int)a[2], (int *)(uintptr_t)a[3]);
+    case LX_bind:       return ilx_net_bind((int)a[0], (const void *)(uintptr_t)a[1], (int)a[2]);
+    case LX_listen:     return ilx_net_listen((int)a[0], (int)a[1]);
+    case LX_connect:    return ilx_net_connect((int)a[0], (const void *)(uintptr_t)a[1], (int)a[2]);
+    case LX_accept:     return ilx_net_accept((int)a[0], (void *)(uintptr_t)a[1], (int *)(uintptr_t)a[2], 0);
+    case LX_accept4:    return ilx_net_accept((int)a[0], (void *)(uintptr_t)a[1], (int *)(uintptr_t)a[2], (int)a[3]);
+    case LX_getsockname:return ilx_net_getname((int)a[0], (void *)(uintptr_t)a[1], (int *)(uintptr_t)a[2], 0);
+    case LX_getpeername:return ilx_net_getname((int)a[0], (void *)(uintptr_t)a[1], (int *)(uintptr_t)a[2], 1);
+    case LX_shutdown:   return ilx_net_shutdown((int)a[0], (int)a[1]);
+    case LX_setsockopt: return ilx_net_setsockopt((int)a[0], (int)a[1], (int)a[2],
+                                                  (const void *)(uintptr_t)a[3], (unsigned)a[4]);
+    case LX_getsockopt: return ilx_net_getsockopt((int)a[0], (int)a[1], (int)a[2],
+                                                  (void *)(uintptr_t)a[3], (unsigned *)(uintptr_t)a[4]);
+    case LX_sendto:     return ilx_net_sendto((int)a[0], (const void *)(uintptr_t)a[1], (size_t)a[2],
+                                              (int)a[3], (const void *)(uintptr_t)a[4], (int)a[5]);
+    case LX_recvfrom:   return ilx_net_recvfrom((int)a[0], (void *)(uintptr_t)a[1], (size_t)a[2],
+                                                (int)a[3], (void *)(uintptr_t)a[4], (int *)(uintptr_t)a[5]);
+    case LX_sendmsg:    return ilx_net_sendmsg((int)a[0], (const void *)(uintptr_t)a[1], (int)a[2]);
+    case LX_recvmsg:    return ilx_net_recvmsg((int)a[0], (void *)(uintptr_t)a[1], (int)a[2]);
+    case LX_sendmmsg:   return ilx_net_sendmmsg((int)a[0], (void *)(uintptr_t)a[1], (unsigned)a[2], (int)a[3]);
+    case LX_recvmmsg:   return ilx_net_recvmmsg((int)a[0], (void *)(uintptr_t)a[1], (unsigned)a[2],
+                                                (int)a[3], (const int64_t *)(uintptr_t)a[4]);
+
+    /* ---- waiting for I/O (src/event.c) ---- */
+    case LX_poll:
+        if (g_trace) {
+            tp("[ilx] poll entry nfds="); tdec((long)a[1]);
+            tp(" timeout="); tdec((long)(int)a[2]);
+            tp(" fd="); tdec(a[0] ? (long)(int)*(const int *)(uintptr_t)a[0] : -1);
+            tp("\n"); tflush();
+        }
+        return ilx_event_poll((void *)(uintptr_t)a[0], (unsigned long)a[1], (int)a[2]);
+    case LX_select:    return ilx_event_select((int)a[0], (uint64_t *)(uintptr_t)a[1],
+                                               (uint64_t *)(uintptr_t)a[2],
+                                               (uint64_t *)(uintptr_t)a[3],
+                                               (int64_t *)(uintptr_t)a[4]);
+    case LX_pselect6:  return ilx_event_pselect6((int)a[0], (uint64_t *)(uintptr_t)a[1],
+                                                 (uint64_t *)(uintptr_t)a[2],
+                                                 (uint64_t *)(uintptr_t)a[3],
+                                                 (const int64_t *)(uintptr_t)a[4],
+                                                 (const uint64_t *)(uintptr_t)a[5]);
+    case LX_ppoll:     return ilx_event_ppoll((void *)(uintptr_t)a[0], (unsigned long)a[1],
+                                              (const int64_t *)(uintptr_t)a[2],
+                                              (const uint64_t *)(uintptr_t)a[3]);
+
+    case LX_ioctl: {
+        /* Terminals: isatty() is ioctl(TCGETS), so without the translation below
+           every program believes its stdin is not a terminal -- which is why a
+           shell never enabled line editing or job control.  Anything we do not
+           translate stays ENOTTY, as it was. */
+        long r = ilx_tty_ioctl((int)a[0], a[1], a[2]);
+        return r == -38 /*ENOSYS*/ ? -25 /*ENOTTY*/ : r;
+    }
+
+    case LX_fcntl:
+        /* F_DUPFD/F_GETFD/F_SETFD have the same numbers on Darwin; F_GETFL and
+           F_SETFL do too, but the *flags they carry* do not: Linux's
+           O_NONBLOCK is 0x800 and Darwin's is 0x4, O_APPEND is 0x400 against
+           0x8, and the async/sync bits differ as well.  Passing them through
+           made every guest attempt to go non-blocking a no-op -- and since the
+           kernel ignored the unknown bit, the descriptor stayed blocking.  That
+           is what made apt's http method sit fifteen seconds inside connect()
+           (the timestamped trace says 15004 ms to return from a call that
+           should have said EINPROGRESS at once). */
+        switch ((int)a[1]) {
+        case 0: case 1: case 2:
+            return ilx_raw3(ILX_CLASS_UNIX | 92 /* fcntl */, (long)a[0], (long)a[1], (long)a[2]);
+        case 3: {                            /* F_GETFL */
+            long r = ilx_raw3(ILX_CLASS_UNIX | 92, (long)a[0], 3, 0);
+            if (r < 0) return r;
+            int lx = (int)r & 3;             /* access mode matches */
+            if (r & O_APPEND)   lx |= 0x400;      /* LX_O_APPEND */
+            if (r & O_NONBLOCK) lx |= 0x800;      /* LX_O_NONBLOCK */
+            if (r & O_ASYNC)    lx |= 0x2000;     /* LX_O_ASYNC */
+            if (r & O_DSYNC)    lx |= 0x1000;     /* LX_O_DSYNC */
+            if (r & O_SYNC)     lx |= 0x101000;   /* LX_O_SYNC */
+            return lx;
+        }
+        case 4: {                            /* F_SETFL */
+            int lx = (int)a[2];
+            int dw = lx & 3;
+            if (lx & 0x400)  dw |= O_APPEND;
+            if (lx & 0x800)  dw |= O_NONBLOCK;
+            if (lx & 0x2000) dw |= O_ASYNC;
+            if (lx & 0x1000) dw |= O_DSYNC;
+            if ((lx & 0x101000) == 0x101000) dw |= O_SYNC;
+            return ilx_raw3(ILX_CLASS_UNIX | 92, (long)a[0], 4, dw);
+        }
+        case 1030: {                         /* F_DUPFD_CLOEXEC */
+            long nfd = ilx_raw3(ILX_CLASS_UNIX | 92, (long)a[0], 0, (long)a[2]);
+            if (nfd >= 0) ilx_raw3(ILX_CLASS_UNIX | 92, nfd, 2 /* F_SETFD */, 1 /* FD_CLOEXEC */);
+            return nfd;
+        }
+        case 1031:                           /* F_SETPIPE_SZ */
+            return (long)(a[2] ? a[2] : 65536);
+        case 1032:                           /* F_GETPIPE_SZ */
+            return 65536;
+        case 1033: {                         /* F_ADD_SEALS */
+            int fd = (int)a[0];
+            unsigned int add = (unsigned int)a[2];
+            for (int i = 0; i < ILX_MAX_MEMFD_SEALS; i++) {
+                if (g_memfd_seals[i].fd == fd) {
+                    if (g_memfd_seals[i].seals & 1U /* F_SEAL_SEAL */) return -ILX_EPERM;
+                    g_memfd_seals[i].seals |= add;
+                    return 0;
+                }
+            }
+            return -ILX_EINVAL;
+        }
+        case 1034: {                         /* F_GET_SEALS */
+            int fd = (int)a[0];
+            for (int i = 0; i < ILX_MAX_MEMFD_SEALS; i++)
+                if (g_memfd_seals[i].fd == fd) return (long)g_memfd_seals[i].seals;
+            return -ILX_EINVAL;
+        }
+        case 5: case 6: case 7:              /* F_GETLK / F_SETLK / F_SETLKW */
+            /* Darwin numbers these differently and `struct flock` is a
+               different shape; see ilx_fs_fcntl_lock. */
+            return ilx_fs_fcntl_lock((int)a[0], (int)a[1], a[2]);
+        default:
+            return -ILX_EINVAL;
+        }
+
+    case LX_lseek:
+        return ilx_raw3(ILX_CLASS_UNIX | 199 /* lseek */, (long)a[0], (long)a[1], (long)a[2]);
+
+    /* ---- files, through the guest root ---- */
+    case LX_openat2: {   /* openat2(dirfd, path, struct open_how *, size) */
+        /*
+         * struct open_how { __u64 flags; __u64 mode; __u64 resolve; }.  With no
+         * resolve constraints it is openat(); with any, we do not implement the
+         * resolution restrictions and say ENOSYS, which is the documented way
+         * for a caller to fall back (sshd, python and xz all probe it).
+         */
+        const uint64_t *how = (const uint64_t *)(uintptr_t)a[2];
+        if (!how || a[3] < 0x18) return -ILX_EINVAL;
+        if (how[2]) return -ILX_ENOSYS;
+        return ilx_fs_open_at((int)a[0], (const char *)(uintptr_t)a[1], (int)how[0], (int)how[1]);
+    }
+
+    case LX_open:   return ilx_fs_open((const char *)(uintptr_t)a[0], (int)a[1], (int)a[2]);
+    case LX_openat:
+        /* AT_FDCWD (-100) only for now; dirfd-relative paths need a fd table */
+        return ilx_fs_open_at((int)a[0], (const char *)(uintptr_t)a[1], (int)a[2], (int)a[3]);
+
+    case LX_stat:   return ilx_fs_stat((const char *)(uintptr_t)a[0], (void *)(uintptr_t)a[1], 0, 0);
+    case LX_lstat:  return ilx_fs_stat((const char *)(uintptr_t)a[0], (void *)(uintptr_t)a[1], 1, 0);
+    case LX_fstat:  return ilx_fs_stat(NULL, (void *)(uintptr_t)a[1], 2, (int)a[0]);
+    case LX_newfstatat:
+        if (a[3] & 0x1000 /* AT_EMPTY_PATH */) return ilx_fs_stat(NULL, (void *)(uintptr_t)a[2], 2, (int)a[0]);
+        return ilx_fs_stat_at((int)a[0], (const char *)(uintptr_t)a[1], (void *)(uintptr_t)a[2],
+                              (a[3] & 0x100 /* AT_SYMLINK_NOFOLLOW */) ? 1 : 0);
+
+    case LX_readlink: return ilx_fs_readlink((const char *)(uintptr_t)a[0], (void *)(uintptr_t)a[1], (size_t)a[2]);
+    case LX_access:   return ilx_fs_access((const char *)(uintptr_t)a[0], (int)a[1]);
+
+    case LX_statfs: {
+        /* Linux struct statfs is 120 bytes of 8-byte fields; Darwin's statfs is
+           a different animal (32-bit sizes first, char arrays for the names), so
+           this translates the real numbers field by field. */
+        struct statfs ds;
+        char host[2048];
+        int e = ilx_fs_path(SP(0), host, sizeof host);
+        if (e) return e;
+        if (statfs(host, &ds) != 0) return -(long)errno;
+        /* /proc must *say* it is procfs: htop refuses to run when the type is
+           not PROC_SUPER_MAGIC ("could not read procfs"), and it is not the only
+           program that checks.  Same for tmpfs on /tmp. */
+        const char *g = SP(0);
+        int64_t magic = LX_EXT4_MAGIC;
+        if (g && strncmp(g, "/proc", 5) == 0) magic = LX_PROC_SUPER_MAGIC;
+        else if (g && strcmp(g, "/dev") == 0) magic = 0x0000;   /* devfs */
+        else if (g && strncmp(g, "/tmp", 4) == 0) magic = LX_TMPFS_MAGIC;
+        ilx_statfs_to_lx_typed(&ds, (int64_t *)(uintptr_t)a[1], magic);
+        return 0;
+    }
+
+    case LX_getcwd: {
+        /* The kernel's answer is a *host* path, and the guest must not see one:
+           git resolved its repository to /Users/tom/Documents/ilinux/root/tmp and
+           then failed to stat /Users.  Strip the root the same way getcwd's
+           sibling /proc/self/cwd does. */
+        const char *pcwd = ilx_fs_proc_cwd();
+        if (pcwd) {                       /* standing in a synthetic /proc dir */
+            size_t n = strlen(pcwd) + 1;
+            if (n > (size_t)a[1]) return -34 /* ERANGE */;
+            memcpy((void *)(uintptr_t)a[0], pcwd, n);
+            return (long)n;
+        }
+        char buf[2048];
+        if (getcwd(buf, sizeof buf)) {
+            const char *root = ilx_fs_root();
+            size_t rl = root ? strlen(root) : 0;
+            const char *guest = buf;
+            if (rl && strncmp(buf, root, rl) == 0 && (buf[rl] == '/' || buf[rl] == 0))
+                guest = buf[rl] ? buf + rl : "/";
+            size_t n = strlen(guest) + 1;
+            if (n > a[1]) return -34 /*ERANGE*/;
+            memcpy((void *)(uintptr_t)a[0], guest, n);
+            return (long)n;
+        }
+        return -(long)errno;
+    }
+
+    /* Root, in the way a container is root: the answer is the identity the guest
+       is told it has, and the kernel enforces the Mac's own for everything it
+       actually happens to touch.  It is also what makes apt and dpkg willing to
+       run. */
+    case LX_getuid:  return (long)g_fuid;
+    case LX_geteuid: return (long)g_feuid;
+    case LX_getgid:  return (long)g_fgid;
+    case LX_getegid: return (long)g_fegid;
+
+    case LX_madvise:
+        return ilx_raw3(ILX_CLASS_UNIX | 75 /* madvise */, (long)a[0], (long)a[1], (long)a[2]);
+
+    case LX_sched_getaffinity: {
+        /* One count for everything that asks: cpuinfo, /proc/status and this.
+           It used to say 2 while /proc/cpuinfo printed 8 and the status mask
+           said 1, so nproc and lscpu disagreed with both. */
+        int nc = ilx_cpu_count();
+        if (a[1] < 8) return -ILX_EINVAL;
+        *(uint64_t *)(uintptr_t)a[2] = nc >= 64 ? ~0ULL : ((1ULL << nc) - 1);
+        return 8;
+    }
+
+    case LX_futex: {
+        /*
+         * FUTEX_WAIT / WAIT_BITSET block (thread.c), WAKE / WAKE_BITSET wake.
+         *
+         * Two details are load-bearing.  The bitset argument (arg 6) only
+         * exists for the BITSET forms; for plain WAIT/WAKE the register holds
+         * whatever the caller left there, and using it as a filter made a
+         * wake invisible to the waiter.  And FUTEX_CLOCK_REALTIME (0x100)
+         * says whether the absolute deadline is REALTIME or MONOTONIC --
+         * glibc's pthread_cond_timedwait uses REALTIME.
+         */
+        uint32_t *uaddr = (uint32_t *)(uintptr_t)a[0];
+        int rawop = (int)a[1];
+        int op = rawop & 0x7f;
+        uint32_t bitset = (op == 9 /*WAIT_BITSET*/ || op == 10 /*WAKE_BITSET*/)
+                          ? (uint32_t)a[5] : 0xffffffffU;
+        int realtime = (rawop & 0x100) != 0;
+
+        if (op == 0 /*WAIT*/ || op == 9 /*WAIT_BITSET*/) {
+            if (!uaddr) return -ILX_EFAULT;
+            const int64_t *abs = NULL;
+            int64_t tmp[2];
+            if (op == 9 && a[3]) {
+                abs = (const int64_t *)(uintptr_t)a[3];   /* absolute deadline */
+            } else if (op == 0 && a[3]) {
+                /* FUTEX_WAIT takes a *relative* timeout; make it absolute on
+                   the monotonic clock, which is what ilx_futex_wait expects. */
+                const int64_t *rel = (const int64_t *)(uintptr_t)a[3];
+                int64_t ms, mns;
+                ilx_clock_monotonic(&ms, &mns);
+                int64_t ns = mns + rel[1];
+                tmp[0] = ms + rel[0] + ns / 1000000000LL;
+                tmp[1] = ns % 1000000000LL;
+                abs = tmp;
+                realtime = 0;
+            }
+            return ilx_futex_wait(uaddr, (uint32_t)a[2], abs, bitset, realtime);
+        }
+        if (op == 1 /*WAKE*/ || op == 10 /*WAKE_BITSET*/)
+            return ilx_futex_wake(uaddr, (int)a[2], bitset);
+        if (op == 3 /*REQUEUE*/ || op == 4 /*CMP_REQUEUE*/)
+            return ilx_futex_requeue(uaddr, (int)a[2], (uint32_t *)(uintptr_t)a[4],
+                                     (int)a[3], op == 4, (uint32_t)a[5]);
+        if (op == 2 /*FD*/ || op == 5 /*WAKE_OP*/) return 0;
+        return -ILX_ENOSYS;                 /* the PI futexes need more than this */
+    }
+
+    case LX_exit:
+        /* Linux: exit(2) ends the calling thread.  In the main thread -- or in a
+           program that never made one -- that is the process, so the
+           single-threaded behaviour is unchanged. */
+        if (!ilx_thread_is_main()) return ILX_EXIT_THREAD;
+        g_exit_status = (int)a[0];
+        g_exiting = 1;
+        return 0;
+
+    case LX_exit_group:
+        g_exit_status = (int)a[0];
+        g_exiting = 1;
+        return 0;
+
+    case LX_rt_sigqueueinfo: {
+        uint64_t ka[3] = { a[0], a[1], 0 };
+        return ilx_sig_kill(ka, 0);
+    }
+    case LX_rt_tgsigqueueinfo: {
+        uint64_t ka[3] = { a[0], a[1], a[2] };
+        return ilx_sig_kill(ka, 1);
+    }
+
+    /* Optional Linux-only kernel feature probes: return ENOSYS cleanly
+       without polluting stderr (Node.js/libuv, strace, glibc, Rust, Go all
+       probe these and have standard fallbacks). */
+    case LX_process_vm_readv:
+    case LX_process_vm_writev:
+    case LX_seccomp:
+    case LX_bpf:
+    case LX_membarrier:
+    case LX_pkey_alloc:
+    case LX_pkey_free:
+    case LX_io_uring_setup:
+    case LX_io_uring_enter:
+    case LX_io_uring_register:
+    case LX_pidfd_open:
+    case LX_landlock_create_ruleset:
+    case LX_futex_waitv:
+        return -ILX_ENOSYS;
+
+    default:
+        ilx_rt_puts("[ilx] unimplemented Linux syscall ");
+        ilx_rt_dec((long)nr);
+        ilx_rt_puts(" at rip="); ilx_rt_hex(rip);
+        ilx_rt_puts(g_strict ? "\n" : " -> ENOSYS\n");
+        if (g_strict) { g_exit_status = 127; g_exiting = 1; }
+        return -ILX_ENOSYS;
+    }
+}
+
+/* --------------------------------------------------------------- trap */
+
+static void ilx_trap(int sig, siginfo_t *si, void *vctx)
+{
+    (void)sig; (void)si;
+    ucontext_t *uc = (ucontext_t *)vctx;
+    x86_thread_state64_t *r = &uc->uc_mcontext->__ss;
+    uint64_t guest_rsp = r->__rsp;
+    uint64_t resume = r->__rip + 1;
+
+    /* Look up this thread's record ONCE per trap (O(1), 0 syscalls when
+       single-threaded; 1 thread_selfid syscall instead of 6+ when MT). */
+    ilx_thread *self = ilx_thread_current(guest_rsp);
+
+    /* Fast path for pure raw / cached syscalls: skip BOTH %gs swaps (2x
+       thread_fast_set_cthread_self64 syscalls) and the full dispatch path
+       whenever tracing, ptrace, and pending signals/timers are inactive. */
+    if (!g_trace && !ilx_ptrace_traced() &&
+        *(unsigned char *)(uintptr_t)(r->__rip - 1) == 0xcc &&
+        *(unsigned char *)(uintptr_t)(r->__rip) == 0x90) {
+        uint64_t nr = r->__rax;
+        long fast_ret = 0;
+        int handled = 1;
+        switch (nr) {
+        case LX_getpid:  fast_ret = g_my_pid ? g_my_pid : ilx_raw0(ILX_CLASS_UNIX | 20); break;
+        case LX_gettid:  fast_ret = self ? (long)ilx_thread_get_tid(self) : g_my_pid; break;
+        case LX_getuid:  fast_ret = (long)g_fuid;  break;
+        case LX_geteuid: fast_ret = (long)g_feuid; break;
+        case LX_getgid:  fast_ret = (long)g_fgid;  break;
+        case LX_getegid: fast_ret = (long)g_fegid; break;
+        case LX_lseek:
+            fast_ret = ilx_raw3(ILX_CLASS_UNIX | 199, (long)r->__rdi, (long)r->__rsi, (long)r->__rdx);
+            break;
+        case LX_pread64:
+            if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+            fast_ret = ilx_raw4(ILX_CLASS_UNIX | 153, (long)r->__rdi, (long)r->__rsi, (long)r->__rdx, (long)r->__r10);
+            if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            break;
+        case LX_pwrite64:
+            if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+            fast_ret = ilx_raw4(ILX_CLASS_UNIX | 154, (long)r->__rdi, (long)r->__rsi, (long)r->__rdx, (long)r->__r10);
+            if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            break;
+        case LX_readv:
+            if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+            fast_ret = ilx_raw3(ILX_CLASS_UNIX | 120, (long)r->__rdi, (long)r->__rsi, (long)r->__rdx);
+            if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            break;
+        case LX_writev:
+            if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+            fast_ret = ilx_raw3(ILX_CLASS_UNIX | 121, (long)r->__rdi, (long)r->__rsi, (long)r->__rdx);
+            if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            break;
+        case LX_read: {
+            int fd = (int)r->__rdi;
+            if (ilx_eventfd_is(fd) || ilx_timerfd_is(fd) || ilx_signalfd_is(fd) || ilx_inotify_is(fd)) {
+                handled = 0;
+            } else {
+                if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+                fast_ret = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)r->__rsi, (long)r->__rdx);
+                if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            }
+            break;
+        }
+        case LX_write: {
+            int fd = (int)r->__rdi;
+            if (ilx_eventfd_is(fd) || ilx_full_is(fd)) {
+                handled = 0;
+            } else {
+                if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+                fast_ret = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, fd, (long)r->__rsi, (long)r->__rdx);
+                if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            }
+            break;
+        }
+        default:
+            handled = 0;
+            break;
+        }
+        if (handled) {
+            if (fast_ret < 0 && fast_ret > -4096) {
+                int lx = ilx_errno_dw_to_lx((int)-fast_ret);
+                if (lx != (int)-fast_ret) fast_ret = -(long)lx;
+            }
+            r->__rax = (uint64_t)fast_ret;
+            r->__rcx = resume;
+            r->__r11 = r->__rflags;
+            r->__rip = resume;
+            if (ilx_posix_timer_has_active() || ilx_sig_pending_ready()) {
+                if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_get_host_tcb(self));
+                if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+                ilx_posix_timer_reap();
+                ilx_sig_deliver_ready(uc);
+                ilx_sig_apply_tty_ucontext_mask(uc);
+                uint64_t back = ilx_thread_get_guest_tp(self);
+                if (!back) back = ilx_guest_tp;
+                if (back) ilx_gs_base_set(back);
+                if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+            }
+            return;
+        }
+    }
+
+    /* Guest code runs with %gs on the Linux TLS block.  Everything below is our
+       own runtime, which is written to survive without a Darwin TCB -- but any
+       future call into libc needs the real one, so hand it back for the duration
+       of the handler and restore the guest's before returning.  (Wine does the
+       same thing around its PE/unix boundary.) */
+    if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_get_host_tcb(self));
+    if (self) ilx_thread_set_in_trap(self, 1); else ilx_runtime_enter();
+    ilx_trap_nr = (long)r->__rax;
+    ilx_trap_guest_rsp = guest_rsp;
+
+    if (g_trace) {
+        tp("["); tdec(g_my_pid); tp("] TRAP at "); thex(r->__rip - 1);
+        tp(" (syscall "); tdec((long)r->__rax); tp(", code "); tdec(si->si_code);
+        tp(")\n"); tflush();
+    }
+
+    /* A trap is one of ours only if it is the two bytes we wrote: int3 + nop.
+       Without the nop check a genuine int3 (compilers emit them as padding) or a
+       trap at a bailed-out site gets dispatched as a syscall -- with whatever
+       happened to be in %rax as the "number" -- and then resumes one byte into
+       the next instruction, which lands the guest somewhere invalid. */
+    if (*(unsigned char *)(uintptr_t)(r->__rip - 1) != 0xcc ||
+        *(unsigned char *)(uintptr_t)(r->__rip) != 0x90) {
+        /* A real int3 in guest code (compilers emit them as padding, and a
+           breakpoint is one) -- i.e. the guest's own SIGTRAP.  Deliver it to
+           the guest's handler if it has one, exactly as Linux would. */
+        /* Always, not only when tracing: a trap we do not recognise is the
+           loudest thing this runtime can learn, and this branch used to keep it
+           to itself whenever the trace was on -- which is exactly when someone
+           is looking. */
+        tp("["); tdec(g_my_pid); tp("] SIGTRAP at "); thex(r->__rip - 1);
+        tp(" but bytes are "); thex(*(unsigned char *)(uintptr_t)(r->__rip - 1));
+        tp(" "); thex(*(unsigned char *)(uintptr_t)(r->__rip));
+        tp(" (not int3;nop) -- not a patched syscall\n"); tflush();
+        if (ilx_ptrace_traced() && ilx_ptrace_mode() == 2 /*M_STEP*/ &&
+            (r->__rflags & 0x100)) {
+            /* The trap flag fired after one instruction: this is a
+               single-step stop, not a signal for the guest. */
+            r->__rflags &= ~0x100ULL;
+            ilx_ptrace_stop(uc, 6 /*R_STEP*/, 5 /*SIGTRAP*/, 0);
+            if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_guest_tp(guest_rsp));
+            ilx_runtime_leave();
+            return;
+        }
+        /* A traced process reports the SIGTRAP to its tracer *first* -- that is
+           the only way a debugger ever sees a breakpoint (gdb writes 0xcc into
+           guest code).  Linux delivers the signal only if the tracer resumes
+           with it; a resume with 0 suppresses it and execution continues where
+           the tracer's SETREGS put rip (gdb rewinds to the int3 and steps it). */
+        if (ilx_ptrace_traced()) {
+            ilx_ptrace_stop(uc, 3 /*R_SIGNAL*/, 5 /*SIGTRAP*/, 0);
+            if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_guest_tp(guest_rsp));
+            ilx_runtime_leave();
+            return;
+        }
+        ilx_siginfo sinfo;
+        memset(&sinfo, 0, sizeof sinfo);
+        sinfo.lx_sig = 5 /* SIGTRAP */;
+        sinfo.code = 0x80 /* SI_KERNEL */;
+        if (ilx_sig_in_delivery() ||
+            ilx_sig_deliver(&sinfo, uc, 0) != 0) {
+            if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_guest_tp(guest_rsp));
+            g_exit_status = 133;
+            g_exiting = 1;
+        }
+    } else {
+        uint64_t a[6];
+        a[0] = r->__rdi; a[1] = r->__rsi; a[2] = r->__rdx;
+        a[3] = r->__r10; a[4] = r->__r8;  a[5] = r->__r9;
+
+        if (ilx_ptrace_traced()) ilx_ptrace_note_nr(r->__rax);
+        /* A traced process stops at syscall entry: the tracer reads the
+           registers through the channel (ptrace.c). */
+        if (ilx_ptrace_traced() && ilx_ptrace_mode() == 1 /*M_SYSCALL*/) {
+            uint64_t keep = r->__rip;
+            r->__rip = resume;                  /* what Linux shows: after syscall */
+            ilx_ptrace_stop(uc, 1 /*R_ENTRY*/, 0, 0);
+            r->__rip = keep;
+        }
+
+        /* rt_sigreturn restored the whole context; the flag is local to this
+           trap so another thread's trap cannot clear it (a process-wide flag
+           did, and concurrent Go signals then resumed at the restorer's
+           int3). */
+        int ctx_rewritten = 0;
+        long ret = dispatch(r->__rax, a, r->__rip - 1, uc, &ctx_rewritten);
+
+        /*
+         * A guest thread called exit(2).  Ending it means pthread_exit(), which
+         * runs the thread's destructors and a Mach call -- and a Mach call made
+         * from inside a signal handler is the deadlock documented in gs.c, so it
+         * cannot happen here.  The thread is sent to a stub in our own image
+         * instead, where it runs *after* this handler has returned, with no
+         * handler on the stack, and can take its Darwin TCB back and end itself.
+         *
+         * (This was hidden for a long time: while every guest thread shared the
+         * main thread's TLS, pthread_self() answered the main thread's port for
+         * all of them, ilx_thread_is_main() said yes, and the whole process was
+         * torn down instead -- which is why it never hung.)
+         */
+        if ((ret == ILX_RESTACK_CHILD || ret == ILX_FORK_CHILD) && uc) {
+            /* Resume the forked child directly in guest code rather than
+               returning through Darwin's _sigtramp/sigreturn.  On macOS 11+,
+               XNU rotates the per-process sigreturn token in fork(), so
+               sigreturn() in the child fails with EINVAL and _sigtramp aborts
+               with ud2 (SIGILL). */
+            x86_thread_state64_t *rs = &uc->uc_mcontext->__ss;
+            uint64_t child_rsp = (ret == ILX_RESTACK_CHILD) ? g_child_stack : rs->__rsp;
+            uint64_t child_rip = (ret == ILX_RESTACK_CHILD) ? g_child_resume : resume;
+            uint64_t rflags = rs->__rflags & ~0x100ULL;
+            uint64_t regs[17];
+            regs[0]  = rs->__rbx;
+            regs[1]  = rs->__rbp;
+            regs[2]  = rs->__r12;
+            regs[3]  = rs->__r13;
+            regs[4]  = rs->__r14;
+            regs[5]  = rs->__r15;
+            regs[6]  = rs->__rdi;
+            regs[7]  = rs->__rsi;
+            regs[8]  = rs->__rdx;
+            regs[9]  = rs->__r8;
+            regs[10] = rs->__r9;
+            regs[11] = rs->__r10;
+            regs[12] = rflags;
+            regs[13] = rflags;
+            regs[14] = child_rip;
+            regs[15] = child_rsp;
+            regs[16] = 0;                     /* fork/vfork/clone returns 0 */
+
+            unsigned char fx[512] __attribute__((aligned(16)));
+            memcpy(fx, &uc->uc_mcontext->__fs.__fpu_fcw, sizeof fx);
+            {   uint32_t mask = *(uint32_t *)(fx + 28);
+                *(uint32_t *)(fx + 24) &= mask ? mask : 0xffbfU; }
+
+            if (g_trace) trace_call(r->__rax, a, 0);
+
+            /* Reset Darwin's thread signal mask to our empty+TTIN/TTOU model. */
+            {   sigset_t empty;
+                sigemptyset(&empty);
+                sigprocmask(SIG_SETMASK, &empty, NULL);
+                ilx_sig_apply_tty_mask_now(ilx_sig_blocked());
+            }
+
+            {   uint64_t back = ilx_thread_guest_tp(guest_rsp);
+                if (!back) back = ilx_guest_tp;
+                ilx_gs_note(2, back, child_rsp, 0);
+                if (back) ilx_gs_base_set(back);
+            }
+            ilx_runtime_leave();
+            ilx_fork_resume(regs, fx);
+            for (;;) { }
+        }
+
+        if (ret == ILX_EXIT_THREAD && uc) {
+            x86_thread_state64_t *rs = &uc->uc_mcontext->__ss;
+            rs->__rdi = (uint64_t)(uint32_t)a[0];          /* the exit status */
+            rs->__rip = (uint64_t)(uintptr_t)ilx_thread_exit_stub;
+            /* A frame of its own, aligned the way the ABI requires at a
+               function's first instruction (rsp % 16 == 8: the stub is entered
+               by a jump, not a call, so it has to look like a call just
+               returned).  Getting this wrong makes the compiler's aligned SSE
+               spills fault, with si_addr reported as 0. */
+            rs->__rsp = ((rs->__rsp - 256) & ~15ULL) - 8;
+            r->__rax = 0;
+            r->__rcx = rs->__rip;
+            r->__r11 = rs->__rflags;
+            r->__rip = rs->__rip;
+            return;
+        }
+
+        if (g_trace) trace_call(r->__rax, a, ret);
+
+        /* One place where Darwin's errno becomes Linux's: 74 of the 122 values
+           agree, but the network ones do not (EAGAIN 35/11, EINPROGRESS 36/115,
+           ECONNREFUSED 61/111), and neither does ENOSYS (78/38).  Everything
+           the runtime returns is in Darwin's numbering, so this is the seam. */
+        if (ret < 0 && ret > -4096) {
+            int lx = ilx_errno_dw_to_lx((int)-ret);
+            if (lx != (int)-ret) ret = -(long)lx;
+        }
+
+        /* rt_sigreturn rewrote the whole context; anything we wrote here would
+           land on top of the state it just restored. */
+        if (!ctx_rewritten) {
+            r->__rax = (uint64_t)ret;
+            r->__rcx = resume;              /* syscall ABI clobbers rcx ... */
+            r->__r11 = r->__rflags;         /* ... and r11 with the flags    */
+            r->__rip = resume;
+        }
+
+        /* Only a syscall whose entry was reported gets an exit stop.  A
+           signal-delivery stop inside a syscall (raise(SIGSTOP)) is not part
+           of Linux's entry/exit pair, and reporting a second stop for it left
+           strace waiting for a syscall that never entered. */
+        if (!g_exiting && ilx_ptrace_traced() && ilx_ptrace_mode() == 1 /*M_SYSCALL*/ &&
+            ilx_ptrace_entry_stopped())
+            ilx_ptrace_stop(uc, 2 /*R_EXIT*/, 0, 0);
+
+        /* A signal that arrived while the guest had it blocked is delivered
+           below in the single shared epilogue (avoiding double work). */
+    }
+
+    if (g_exiting) {
+        /* A traced process tells its tracer it is leaving before the real
+           exit; after that the tracer's wait4 falls through to the kernel to
+           reap it.  With PTRACE_O_TRACEEXIT the tracer first gets the
+           PTRACE_EVENT_EXIT stop, where it can still read the victim
+           (strace prints the pending syscall's "= ?" from there). */
+        ilx_ptrace_exit_event(g_exit_status);
+        ilx_ptrace_exit_stop(g_exit_status);
+        if (g_trace) { tp("["); tdec(g_my_pid); tp("] real exit "); tdec(g_exit_status);
+                       tp("\n"); tflush(); }
+        if (!g_trace) { ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, g_exit_status); }
+        if (g_verbose) {
+            ilx_rt_puts("[");
+            ilx_rt_dec(g_my_pid);
+            ilx_rt_puts("] guest exited with status ");
+            ilx_rt_dec(g_exit_status);
+            ilx_rt_puts("\n");
+        }
+        ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, g_exit_status);
+        for (;;) { }
+    }
+    /* Deliver whatever became deliverable during the syscall.  A signal that
+       arrives after this point but before sigreturn restores the context is
+       handled by ilx_sig_async on the runtime's signal stack; it cannot get a
+       guest frame there, so it is queued instead (see sig.c) and the waits
+       consult ilx_sig_pending_ready() so they never sleep through it. */
+    if (!g_exiting) {
+        ilx_posix_timer_reap();
+        ilx_sig_deliver_ready(uc);
+        ilx_sig_apply_tty_ucontext_mask(uc);
+    }
+
+    /* Back to *this thread's* Linux TLS -- not the process-wide one, which is
+       the main thread's.  Restoring the global here meant that the first
+       syscall a guest thread made moved its %gs onto the main thread's thread
+       pointer, so every thread then shared one TLS block: pthread_self() and
+       __thread variables answered identically everywhere (python: "non-NULL
+       old thread state").
+       The lookup can come up empty -- a guest that runs on its own sigaltstack,
+       or a stack pointer that has wandered -- and then the process-wide value is
+       still the right answer for the main thread, so it is the fallback.  It
+       must be a fallback and not nothing: %gs = 0 takes the guest's TLS away
+       from it entirely, which is a crash in every program that touches errno. */
+    {   uint64_t back = ilx_thread_get_guest_tp(self);
+        if (!back) back = ilx_guest_tp;
+        ilx_gs_note(2, back, guest_rsp, 0);
+        if (back) ilx_gs_base_set(back);
+        else if (g_trace) { tp("[ilx] no thread for rsp="); thex(guest_rsp);
+                            tp(" and no process-wide thread pointer\n"); tflush(); }
+    }
+    /* Last: until the guest's registers and TLS are back, a signal arriving here
+       describes *our* context and may not be delivered from it. */
+    if (self) ilx_thread_set_in_trap(self, 0); else ilx_runtime_leave();
+}
+
+/*
+ * A fault inside guest code: SIGSEGV/SIGBUS/SIGILL/SIGFPE, i.e. the signals the
+ * guest cannot be allowed to own on the Darwin side, because they are also how
+ * a *guest* fault reaches us.
+ *
+ * If the guest installed a handler, it runs, with a Linux frame carrying the
+ * faulting context and si_addr -- a program with its own crash handler sees
+ * exactly what Linux would give it, and if that handler returns, the faulting
+ * instruction is re-executed (and faults again), which is also what Linux does.
+ * Otherwise report where it happened: address, rip and the registers that
+ * usually identify the culprit.
+ */
+/* How many reports are on the stack.  A fault that arrives with this already
+   set is the reporter itself faulting (it reads memory -- the faulting code, the
+   stack -- which is exactly the memory that may not be there), so the second
+   report says what little it safely can and stops.  It must not simply give up:
+   a silent exit looks like a hang, and it was a silent exit that hid the cause
+   the first time this happened. */
+static int g_reporting;
+
+static void ilx_fault(int sig, siginfo_t *si, void *vctx)
+{
+    ucontext_t *uc = (ucontext_t *)vctx;
+    x86_thread_state64_t *r = &uc->uc_mcontext->__ss;
+    /* A guarded probe (PTRACE_PEEK/POKE) turning a bad tracer address into
+       EIO instead of a runtime crash.  Nothing has been touched yet, so the
+       longjmp lands exactly where the probe started. */
+    ilx_probe_fault(sig);
+    int was_in_runtime = ilx_in_trap();      /* sampled before we enter it */
+    int depth = g_reporting++;
+    uint64_t guest_rsp = r->__rsp;
+    if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_host_tcb(guest_rsp));
+
+    if (depth > 2) { ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 128 + sig); for (;;) { } }
+    if (depth) { tp("[ilx] the report itself faulted -- the rest of it is missing\n"); tflush(); }
+
+    ilx_runtime_enter();
+
+    /* Darwin's exception state carries what Linux puts in trapno/err/cr2. */
+    ilx_siginfo sinfo;
+    memset(&sinfo, 0, sizeof sinfo);
+    sinfo.lx_sig = ilx_sig_darwin_to_lx(sig);
+    sinfo.code = si->si_code;
+    sinfo.addr = si->si_addr;
+    /* Darwin raises SIGBUS for an instruction fetch from a non-executable
+       page (NX); Linux raises SIGSEGV there.  A debugger depends on the
+       difference: gdb's startup self-test expects SIGSEGV from exactly this
+       fault and rejects anything else (it is how gdb probes the kernel for
+       the old "ret to non-executable memory" bug). */
+    if (sig == SIGBUS) {
+        int mp = 0; uint64_t mo; const char *mpath;
+        if ((uint64_t)(uintptr_t)si->si_addr == r->__rip &&
+            ilx_maps_lookup(r->__rip, &mp, &mo, &mpath) && !(mp & 4))
+            sinfo.lx_sig = 11 /* SIGSEGV */;
+    }
+
+    /*
+     * A fault that keeps happening in the same place.
+     *
+     * If the guest has a SIGSEGV handler, that handler runs, returns, and the
+     * faulting instruction is re-executed and faults again -- which is exactly
+     * what Linux does, and what a program that means to repair the fault
+     * expects.  But when *we* are what made it fault, the result is a silent
+     * infinite loop: control never returns to guest code where a Ctrl-C could
+     * arrive, and the report below never prints because the delivery succeeded.
+     * That is where mc sat (and python3 before it).  Counting repeats turns a
+     * hang into a diagnosis.
+     */
+    {
+        static uint64_t last_rip, last_addr;
+        static int repeats;
+        if (r->__rip == last_rip && (uint64_t)(uintptr_t)si->si_addr == last_addr) {
+            if (++repeats >= 8) {
+                tp("["); tdec(g_my_pid);
+                tp("] the same guest fault 8 times: rip="); thex(r->__rip);
+                tp(" addr="); thex((uint64_t)(uintptr_t)si->si_addr);
+                tp(" -- giving up\n"); tflush();
+                ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 128 + sig);
+                for (;;) { }
+            }
+        } else { last_rip = r->__rip; last_addr = (uint64_t)(uintptr_t)si->si_addr; repeats = 1; }
+    }
+
+    if (g_trace) {                     /* name it even when a handler takes it */
+        tp("[ilx] fault "); tdec(sig);
+        tp(" in "); tp(was_in_runtime ? "the runtime" : "guest code");
+        tp(": rip="); thex(r->__rip);
+        tp(" addr="); thex((uint64_t)(uintptr_t)si->si_addr);
+        tp(" handler="); thex(ilx_sig_handler_for(sinfo.lx_sig));
+        tp("\n"); tflush();
+        /* Which mapping is which side of the fault in?  A SIGBUS on an
+           instruction fetch is what an NX page looks like on Darwin, and the
+           prot/path of the mapping says so at a glance. */
+        for (int w = 0; w < 2; w++) {
+            uint64_t a = w ? r->__rip : (uint64_t)(uintptr_t)si->si_addr;
+            int mp; uint64_t mo; const char *mpath;
+            tp(w ? "      rip  in: " : "      addr in: ");
+            if (ilx_maps_lookup(a, &mp, &mo, &mpath))
+                { tp("[prot="); tdec(mp); tp(" off="); thex(mo); tp(" ");
+                  tp(mpath && *mpath ? mpath : "(anon)"); tp("]"); }
+            else tp("(unmapped)");
+            tp("\n"); tflush();
+        }
+        { tp("      rip words:");
+          for (int i = -1; i < 3; i++) {
+              uint64_t v;
+              if (ilx_mem_read((r->__rip & ~7ULL) + (uint64_t)(i * 8), &v) == 0)
+                  { tp(" "); thex(v); }
+              else tp(" <bad>");
+          }
+          tp("\n"); tflush();
+        }
+        { tp("      stack@"); thex(r->__rsp); tp(":");
+          for (int i = 0; i < 32; i++) {
+              uint64_t v;
+              if (ilx_mem_read((r->__rsp & ~7ULL) + (uint64_t)(i * 8), &v) == 0)
+                  { tp(" "); thex(v); }
+              else { tp(" <bad>"); break; }
+          }
+          tp("\n"); tflush();
+        }
+        /* Full register set, and the first words at %rdi: when the fault is a
+           NULL field inside a data structure (gcc's bitmap_set_bit, for
+           example) the argument pointer and its contents say which object it
+           was, and the argument list says why. */
+        tp("      regs: rax="); thex(r->__rax);
+        tp(" rbx="); thex(r->__rbx);
+        tp(" rcx="); thex(r->__rcx);
+        tp(" rdx="); thex(r->__rdx);
+        tp(" rsi="); thex(r->__rsi);
+        tp(" rdi="); thex(r->__rdi);
+        tp(" rbp="); thex(r->__rbp);
+        tp(" r8="); thex(r->__r8);
+        tp(" r9="); thex(r->__r9);
+        tp(" r10="); thex(r->__r10);
+        tp(" r11="); thex(r->__r11);
+        tp(" r12="); thex(r->__r12);
+        tp(" r13="); thex(r->__r13);
+        tp(" r14="); thex(r->__r14);
+        tp(" r15="); thex(r->__r15);
+        tp("\n");
+        if (r->__rdi >= 0x10000 && r->__rdi < 0x800000000000ULL) {
+            tp("      [rdi]:");
+            for (int i = 0; i < 4; i++) {
+                uint64_t v;
+                if (ilx_mem_read((r->__rdi & ~7ULL) + (uint64_t)(i * 8), &v) == 0)
+                    { tp(" "); thex(v); }
+                else tp(" <bad>");
+            }
+            tp("\n");
+        }
+        /* A fault inside a lookup (a bitmap's splay tree, for instance) means
+           the object the lookup started from was corrupted.  Find it: scan the
+           guest stack for a word V whose field at +8 equals the value just
+           loaded (%rdi), and print V and its first four words.  If V is the
+           bitmap head, whether the other fields are still sane says whether a
+           single field was overwritten or the whole object was reused. */
+        if (r->__rdi >= 0x10000 && r->__rdi < 0x800000000000ULL &&
+            r->__rsp >= 0x10000 && r->__rsp < 0x800000000000ULL) {
+            uint64_t lim = r->__rsp + (256 << 10);
+            for (uint64_t sp2 = r->__rsp & ~7ULL; sp2 < lim; sp2 += 8) {
+                uint64_t v, f1;
+                if (ilx_mem_read(sp2, &v) != 0) break;      /* unmapped stack top */
+                if (v < 0x10000 || v >= 0x800000000000ULL) continue;
+                if (ilx_mem_read(v + 8, &f1) != 0 || f1 != r->__rdi) continue;
+                tp("      object@"); thex(v); tp(":");
+                for (int i = 0; i < 4; i++) {
+                    uint64_t w; tp(" ");
+                    if (ilx_mem_read(v + (uint64_t)(i * 8), &w) == 0) thex(w);
+                    else tp("<bad>");
+                }
+                tp("\n"); tflush();
+                break;
+            }
+        }
+        tflush();
+    }
+
+    /* A fault inside the runtime itself (or while building a frame) must not be
+       handed to a guest handler: the context it would resume into is ours. */
+    if (!was_in_runtime && sinfo.lx_sig && ilx_ptrace_traced() && uc) {
+        /* Linux stops a traced process on a synchronous fault and lets the
+           tracer decide whether the signal is delivered; the faulting
+           instruction stays pending.  gdb's NX self-test expects exactly
+           this stop (with SIGSEGV, see above) before it kills the probe. */
+        int rsig = ilx_ptrace_fault_stop(uc, sinfo.lx_sig);
+        if (rsig) {
+            /* The tracer resumed with the signal: deliver it now, at the
+               point of the fault, as Linux would.  SIGKILL and SIGSTOP are
+               not deliverable through a handler; take the kill path. */
+            if (rsig == 9 /*SIGKILL*/ || rsig == 19 /*SIGSTOP*/) {
+                int d = ilx_sig_lx_to_darwin(rsig);
+                if (d) ilx_raw3(ILX_CLASS_UNIX | 37 /*kill*/,
+                                ilx_raw0(ILX_CLASS_UNIX | 20), (long)d, 0);
+            } else {
+                ilx_siginfo d;
+                memset(&d, 0, sizeof d);
+                d.lx_sig = rsig;              /* code 0 = SI_USER */
+                if (!ilx_sig_in_delivery() && ilx_sig_deliver(&d, uc, 0) == 0) {
+                    g_reporting = depth;
+                    if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_guest_tp(guest_rsp));
+                    ilx_runtime_leave();
+                    return;
+                }
+                ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 128 + rsig);
+                for (;;) { }
+            }
+        }
+        g_reporting = depth;
+        if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_guest_tp(guest_rsp));
+        ilx_runtime_leave();
+        return;                    /* suppressed: retry the instruction */
+    }
+
+    if (!was_in_runtime && sinfo.lx_sig &&
+        ilx_sig_deliver(&sinfo, uc, 1 /* a synchronous fault is never blocked */) == 0) {
+        g_reporting = depth;
+        if (ilx_guest_tp) ilx_gs_base_set(ilx_thread_guest_tp(guest_rsp));
+        ilx_runtime_leave();
+        return;
+    }
+
+    tp("["); tdec(g_my_pid); tp("] ");
+    if (was_in_runtime) tp("fault in the RUNTIME, not the guest: ");
+    else tp("guest ");
+    tp(sig == SIGBUS ? "SIGBUS" : (sig == SIGILL ? "SIGILL" :
+                                   (sig == SIGFPE ? "SIGFPE" : "SIGSEGV")));
+    tp(" at rip="); thex(r->__rip);
+    tp(" addr="); thex((uint64_t)(uintptr_t)si->si_addr);
+    tp("\n    rax="); thex(r->__rax);
+    tp(" rbx="); thex(r->__rbx);
+    tp(" rcx="); thex(r->__rcx);
+    tp(" rdi="); thex(r->__rdi);
+    tp(" rsi="); thex(r->__rsi);
+    tp(" rsp="); thex(r->__rsp);
+    tp(" rbp="); thex(r->__rbp);
+    /* Only from an address that could be code, and only in the outermost report:
+       at rip=0 this reads 0xfffffffffffffff8..0x10, which is unmapped, so the
+       *report* faults -- the hang, hiding its own cause. */
+    if (!depth && r->__rip >= 0x20000 && r->__rip < 0x800000000000ULL) {
+        tp("\n    bytes @rip-8:");
+        for (int i = -8; i < 16; i++) { tp(" "); thex(*(unsigned char *)(uintptr_t)(r->__rip + i)); }
+    }
+    /* Where we came from.  A fault reported as "in the guest" can still be one
+       of *our* calls into Darwin (the abort above only knows whether the trap
+       handler is on the stack, and during startup it is not).  The word at %rsp
+       is the return address of the faulting call, so it names the caller: guest
+       code lives at 0x400000 / 0x7f0000000000, our runtime at 0x10000..0x2d000,
+       and Darwin above 0x7fff0000000000. */
+    if (!depth && r->__rsp >= 0x10000 && r->__rsp < 0x800000000000ULL) {
+        uint64_t *sp = (uint64_t *)(uintptr_t)r->__rsp;
+        tp("\n    at rsp:");
+        for (int i = 0; i < 8; i++) { tp(" "); thex(sp[i]); }
+        uint64_t bp = r->__rbp;
+        tp("\n    frames:");
+        for (int i = 0; i < 6; i++) {
+            /* only ever walk up the page range the live stack must occupy */
+            if (bp < r->__rsp || bp > r->__rsp + (64 << 10) || (bp & 7)) break;
+            uint64_t *fr = (uint64_t *)(uintptr_t)bp;
+            tp(" "); thex(fr[1]);
+            if (fr[0] <= bp) break;
+            bp = fr[0];
+        }
+    }
+    tp("\n"); tflush();
+    ilx_gs_dump();
+    ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 128 + sig);
+    for (;;) { }
+}
+
+void ilx_trap_install(ilx_image *img)
+{
+    (void)img;
+    g_my_pid = ilx_raw0(ILX_CLASS_UNIX | 20 /* getpid */);
+
+    /* The runtime's own alt stack first: every handler below runs on it, so a
+       guest that faults with a wrecked %rsp still gets reported properly.  It
+       also means the SIGTRAP handler no longer borrows the guest's stack, which
+       used to clobber up to a hundred bytes below the guest's %rsp on every
+       syscall. */
+    ilx_sig_init();
+
+    struct sigaction sa;
+    memset(&sa, 0, sizeof sa);
+    sa.sa_sigaction = ilx_trap;
+    sa.sa_flags = SA_SIGINFO | SA_NODEFER | SA_ONSTACK;
+    /* Everything else stays blocked while we translate a syscall, so a signal
+       that arrives mid-syscall is delivered on the way back out -- with the
+       guest's post-syscall context, which is the moment Linux would pick too. */
+    if (sigaction(SIGTRAP, &sa, NULL) != 0) {
+        ilx_rt_puts("[ilx] cannot install SIGTRAP handler\n");
+        ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 1);
+    }
+    struct sigaction fa;
+    memset(&fa, 0, sizeof fa);
+    fa.sa_sigaction = ilx_fault;
+    /* SA_NODEFER: the reporter reads guest memory, and a read of memory that
+       is not there must be able to arrive as a nested SIGSEGV so the probe in
+       ilx_mem_read() can longjmp back.  Without it the synchronous fault stays
+       blocked and the handler hangs instead of reporting. */
+    fa.sa_flags = SA_SIGINFO | SA_ONSTACK | SA_NODEFER;
+    sigaction(SIGSEGV, &fa, NULL);
+    sigaction(SIGBUS,  &fa, NULL);
+    sigaction(SIGILL,  &fa, NULL);
+    sigaction(SIGFPE,  &fa, NULL);
+}
+
+int ilx_trace_on(void) { return g_trace; }
+
+void ilx_trap_set_verbose(int v) { g_verbose = v; }
+
+/* The loader tells us where the guest image ends; brk() starts there, the same
+   place Linux would put it. */
+void ilx_heap_init(void) { heap_init(); }

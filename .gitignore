@@ -1,0 +1,35 @@
+# macOS metadata
+.DS_Store
+
+# Build outputs
+build/
+/ilinux
+*.o
+*.dSYM/
+
+# Guest Linux root filesystems (download separately; see README.md)
+/root/
+/alpine-root/
+/debian13-amd64/
+
+# Third-party reference sources & downloaded archives
+/reference/
+/busybox
+/busybox-*/
+/elf.c
+*.deb
+*.tar.gz
+*.tar.xz
+
+# Prebuilt guest test binaries (keep only the 13 KB static hello for `make check`)
+/guest/bin/*
+!/guest/bin/hello
+
+# Local scratch/test files
+/h
+/h.cpp
+/t
+/t.c
+/test
+/test.c
+/readme
