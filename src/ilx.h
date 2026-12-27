@@ -77,7 +77,16 @@ typedef struct {
 #define ET_EXEC 2
 #define ET_DYN  3
 
-#define EM_X86_64 62
+#define EM_X86_64  62
+#define EM_AARCH64 183
+#ifdef __aarch64__
+#define ILX_ELF_MACHINE EM_AARCH64
+#define ILX_PAGE_SIZE   16384ULL
+#else
+#define ILX_ELF_MACHINE EM_X86_64
+#define ILX_PAGE_SIZE   4096ULL
+#endif
+#define ILX_PAGE_MASK   (ILX_PAGE_SIZE - 1)
 
 #define PT_LOAD       1
 #define PT_DYNAMIC    2
@@ -97,12 +106,18 @@ typedef struct {
  * rdi/rsi/rdx/r10/r8/r9, and the carry flag set on error (rax = errno).
  * The class lives in the high byte: 2 = BSD/unix, 3 = machdep.
  */
-#define ILX_CLASS_UNIX   0x2000000L
+#ifdef __aarch64__
+/* On Darwin arm64, BSD syscall numbers are passed directly in x16 (no class
+   prefix); machdep fast traps use x16 = 0x80000000 with trap nr in x3. */
+#define ILX_CLASS_UNIX    0L
+#define ILX_CLASS_MACHDEP 0x80000000L
+#else
+#define ILX_CLASS_UNIX    0x2000000L
 #define ILX_CLASS_MACHDEP 0x3000000L
+#endif
 
-/* The kernel call itself lives in raw.S (see the comment there for why). */
-extern long ilx_rawcall(long nr, const long args[6]);
-extern unsigned char ilx_rawcall_cf;
+/* The kernel call itself lives in raw.S (thread-safe carry-flag output). */
+extern long ilx_rawcall(long nr, const long args[6], int *cf_out);
 
 /* Returns the raw rax; *err is set to the errno when the kernel reported one
    (carry flag set), otherwise 0. */
@@ -110,10 +125,11 @@ static inline long ilx_rawsys(long nr, long a1, long a2, long a3,
                               long a4, long a5, long a6, int *err)
 {
     long args[6];
+    int cf = 0;
     args[0] = a1; args[1] = a2; args[2] = a3;
     args[3] = a4; args[4] = a5; args[5] = a6;
-    long ret = ilx_rawcall(nr, args);
-    if (err) *err = ilx_rawcall_cf ? (int)ret : 0;
+    long ret = ilx_rawcall(nr, args, &cf);
+    if (err) *err = cf ? (int)ret : 0;
     return ret;
 }
 
@@ -211,6 +227,7 @@ int  ilx_elf_load_interp(ilx_image *img);
 int  ilx_patch_file(const char *path);
 int  ilx_unpatch_file(const char *path);
 long ilx_patch_mapped(int fd, uint64_t file_off, uint64_t vaddr, uint64_t len, int prot);
+void ilx_patch_memory(uint64_t addr, uint64_t len);
 void ilx_reserve_guest_span(const char *path);
 void ilx_reserve_heap_area(void);
 
@@ -219,7 +236,15 @@ void ilx_reserve_heap_area(void);
    is where Darwin keeps its own heap and our signal alt stack -- see
    ilx_reserve_heap_area() in loader.c.  Nothing of Darwin's lives this high, and
    the range is reserved PROT_NONE before anything of ours is allocated. */
+#ifdef __aarch64__
+#ifdef ILX_IOS
+#define ILX_BRK_BASE    0x500000000ULL
+#else
+#define ILX_BRK_BASE    0x400000000ULL
+#endif        /* 16 GB (above Mach-O & dyld) */
+#else
 #define ILX_BRK_BASE    0x100000000ULL        /* 4 GB */
+#endif
 #define ILX_BRK_RESERVE (1024ULL << 20)       /* 1 GB, taken as holes only */
 void ilx_build_stack(ilx_image *img, int argc, char **argv, char **envp,
                      uint64_t *sp_out);
@@ -231,6 +256,7 @@ void ilx_self_extent(uint64_t *lo, uint64_t *hi);   /* loader.c: our own Mach-O 
 /* tty.c -- terminal ioctls (termios translation lives there, see the header) */
 long ilx_tty_ioctl(int fd, uint64_t req, uint64_t arg);
 const char *ilx_pty_name_for(int num);
+int         ilx_pty_num_for(const char *darwin_name);
 
 /* thread.c -- guest threads and futex */
 typedef struct ilx_thread ilx_thread;
@@ -244,10 +270,20 @@ struct ilx_altstack {
     int active;         /* handlers currently running on this altstack      */
 };
 struct ilx_altstack *ilx_thread_altstack(uint64_t rsp);
-void ilx_thread_fork_child(void);
+void ilx_thread_fork_child(uint64_t caller_rsp);
 /* Per-thread runtime state used to decide whether a signal may be delivered
    straight into the guest.  A process-wide flag let another thread's trap
    clear it under Go's concurrent signal storms. */
+/* Per-thread fault & demand-W^X tracking (avoids process-wide races in JVM/V8). */
+typedef struct {
+    int      fault_depth;
+    uint64_t jit_last_pc, jit_last_addr;
+    int      jit_rep;
+    uint64_t fault_last_pc, fault_last_addr;
+    int      fault_rep;
+} ilx_fault_tls;
+ilx_fault_tls *ilx_thread_fault_tls(uint64_t rsp);
+void ilx_maps_fork_child(void);
 void ilx_thread_enter_trap(void);
 void ilx_thread_leave_trap(void);
 int  ilx_thread_in_trap(void);
@@ -258,6 +294,7 @@ void ilx_thread_init_main(uint64_t rsp, uint64_t guest_tp);
 ilx_thread *ilx_thread_self_by_rsp(uint64_t rsp);
 ilx_thread *ilx_thread_current(uint64_t rsp);
 uint64_t ilx_thread_get_host_tcb(ilx_thread *t);
+uint64_t ilx_thread_get_host_sp(ilx_thread *t);
 uint64_t ilx_thread_get_guest_tp(ilx_thread *t);
 int  ilx_thread_get_tid(ilx_thread *t);
 void ilx_thread_set_in_trap(ilx_thread *t, int v);
@@ -282,6 +319,8 @@ int  ilx_thread_is_main(void);
 int  ilx_thread_owns_tid(int tid);
 void ilx_thread_set_clear_tid(int *p);
 void ilx_thread_set_main_tp(uint64_t tp);
+void ilx_thread_set_tp(ilx_thread *t, uint64_t tp);
+uint64_t ilx_thread_exit_stack(ilx_thread *t);
 int  ilx_thread_tid_at(int i);
 uint64_t ilx_thread_mask_at(int i);         /* ~0 for an unused slot */
 int  ilx_thread_tid_of_self(void);
@@ -294,6 +333,7 @@ long ilx_thread_kill(int tid, int dsig);
 long ilx_futex_wait(uint32_t *addr, uint32_t val, const int64_t *abs, uint32_t bitset, int realtime);
 long ilx_futex_wake(uint32_t *addr, int n, uint32_t bitset);
 long ilx_futex_requeue(uint32_t *addr, int nwake, uint32_t *addr2, int nreq, int cmp, uint32_t cmpval);
+long ilx_futex_wake_op(uint32_t *addr, int nwake, uint32_t *addr2, int nwake2, uint32_t val3);
 
 /* ptrace.c -- Linux's ptrace between two ilinux processes (see that file) */
 long ilx_ptrace(int request, int pid, void *addr, void *data);
@@ -327,12 +367,15 @@ long ilx_proc_open(const char *path, int lxflags, int mode);
 int  ilx_proc_readlink(const char *path, char *out, size_t n);
 int  ilx_proc_exists(const char *path);
 int  ilx_proc_is_link(const char *path);
-void ilx_proc_closed(int fd);      /* release a materialized /proc directory */
+void ilx_proc_closed(int fd);      /* release a materialized /proc or /sys directory */
+const char *ilx_proc_dir_path(int fd);
 /* proc.c: the guest's own view of its address space, for /proc/self/maps */
 void ilx_maps_add(uint64_t lo, uint64_t hi, int prot, uint64_t off, const char *path);
 void ilx_maps_remove(uint64_t lo, uint64_t hi);
 void ilx_maps_protect(uint64_t lo, uint64_t hi, int prot);
 int  ilx_proc_count(void);
+void ilx_proc_kill_all_others(void);
+long ilx_syslog(int type, char *buf, int len);
 void ilx_host_mem(uint64_t *total, uint64_t *free_kb, uint64_t *avail_kb);
 void ilx_host_vm(uint64_t *total, uint64_t *free_kb, uint64_t *avail_kb,
                  uint64_t *active_kb, uint64_t *inactive_kb, uint64_t *wired_kb);
@@ -369,6 +412,9 @@ long ilx_net_sendmmsg(int fd, void *vec, unsigned vlen, int flags);
 long ilx_net_recvmmsg(int fd, void *vec, unsigned vlen, int flags, const int64_t *timeout);
 void ilx_net_closed(int fd);
 void ilx_net_dup(int oldfd, int newfd);
+int  ilx_net_nl_is(int fd);
+long ilx_net_nl_write(int fd, const void *buf, size_t len);
+long ilx_net_ioctl(int fd, uint64_t req, uint64_t arg);
 
 /* event.c -- poll/select */
 long ilx_event_poll(void *fds, unsigned long nfds, int timeout_ms);
@@ -405,8 +451,11 @@ long ilx_fs_stat_at(int dirfd, const char *guest, void *buf, int kind);
 long ilx_fs_readlink(const char *guest, char *buf, size_t n);
 long ilx_fs_readlink_at(int dirfd, const char *guest, char *buf, size_t n);
 long ilx_fs_access(const char *guest, int mode);
+long ilx_fs_access_at(int dirfd, const char *guest, int mode);
 long ilx_fs_getdents64(int fd, void *buf, size_t len);
 void ilx_fs_forget(int fd);
+int  ilx_fs_is_dir_cached(int fd);
+void ilx_fs_rewind_dir(int fd);
 void ilx_fs_set_proc_cwd(const char *p);   /* the guest chdir'd into /proc */
 const char *ilx_fs_proc_cwd(void);
 void ilx_fs_set_proc_cwd_fd(int fd);
@@ -467,10 +516,9 @@ long ilx_shmctl(int shmid, int cmd, void *buf);
 uint64_t ilx_vdso_init(void);
 uint64_t ilx_vdso_addr(void);
 
-#ifdef ILX_MOD_USB
-/* mod_usb.c -- toggleable USB-Serial (/dev/ttyUSB*, DTR/RTS, IOSSIOSPEED) */
-int  ilx_usb_resolve_dev(const char *guest, char *out, size_t outsz);
-long ilx_usb_tty_ioctl(int fd, uint64_t req, uint64_t arg);
+#ifdef __aarch64__
+/* proc.c -- dynamic host ARM64 hardware capabilities (sysctlbyname -> Linux HWCAP/HWCAP2) */
+void ilx_arm64_hwcaps(uint64_t *hwcap, uint64_t *hwcap2);
 #endif
 
 /* gs.c -- %gs (Linux TLS) handling */
@@ -574,6 +622,9 @@ int  ilx_sig_darwin_to_lx(int d);
 int  ilx_probe_fault(int sig);
 int  ilx_mem_read(uint64_t addr, uint64_t *out);
 int  ilx_mem_write(uint64_t addr, uint64_t val);
+#if defined(__aarch64__) && defined(ILX_IOS)
+int  ilx_probe_rwx_page(void *page);
+#endif
 /* What a guest address belongs to (for the fault report). */
 int  ilx_maps_lookup(uint64_t addr, int *prot, uint64_t *off, const char **path);
 extern void ilx_sig_restorer(void);         /* for guests with no SA_RESTORER */

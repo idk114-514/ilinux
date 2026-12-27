@@ -122,9 +122,10 @@ long ilx_inotify_init(int flags)
     int fds[2];
     if (pipe(fds) != 0) { pthread_mutex_unlock(&g_in_lock); return -(long)errno; }
     fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL, 0) | O_NONBLOCK);
-    if (flags & 0x80000 /* IN_NONBLOCK */)
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
+    if (flags & 0x800 /* IN_NONBLOCK == O_NONBLOCK */)
         fcntl(fds[0], F_SETFL, fcntl(fds[0], F_GETFL, 0) | O_NONBLOCK);
-    if (flags & 0x80000 /* IN_CLOEXEC, same value */)
+    if (flags & 0x80000 /* IN_CLOEXEC == O_CLOEXEC */)
         fcntl(fds[0], F_SETFD, FD_CLOEXEC);
 
     in_inst *in = &g_in[slot];
@@ -155,10 +156,13 @@ static void in_emit(in_inst *in, int wd, uint32_t mask, uint32_t cookie,
         memcpy(p + 16, name, namelen);
         memset(p + 16 + namelen, 0, len - namelen);
     }
+    int was_empty = (in->qn == 0);
     in->qn += need;
-    char b = 1;
-    ssize_t r = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, in->wfd, (long)(uintptr_t)&b, 1);
-    (void)r;
+    if (was_empty) {
+        char b = 1;
+        ssize_t r = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, in->wfd, (long)(uintptr_t)&b, 1);
+        (void)r;
+    }
 }
 
 static void *in_thread(void *arg)
@@ -269,32 +273,43 @@ long ilx_inotify_rm_watch(int ifd, int wd)
 
 long ilx_inotify_read(int fd, void *buf, size_t len)
 {
-    in_inst *in;
-    pthread_mutex_lock(&g_in_lock);
-    in = inst_of(fd);
-    if (!in) { pthread_mutex_unlock(&g_in_lock); return -9; }
-    if (in->qn == 0) {
-        pthread_mutex_unlock(&g_in_lock);
-        /* Nothing queued: wait on the pipe, which is what says "there is
-           something" -- and what poll() reports on. */
-        char b;
-        long r = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)(uintptr_t)&b, 1);
-        if (r < 0) return r;
+    for (;;) {
         pthread_mutex_lock(&g_in_lock);
-        in = inst_of(fd);
+        in_inst *in = inst_of(fd);
         if (!in) { pthread_mutex_unlock(&g_in_lock); return -9; }
+        if (in->qn > 0) {
+            size_t n = in->qn < len ? in->qn : len;
+            memcpy(buf, in->q, n);
+            memmove(in->q, in->q + n, in->qn - n);
+            in->qn -= n;
+            if (in->qn == 0) {
+                /* Drain any wake-up bytes without blocking. */
+                int fl = fcntl(fd, F_GETFL, 0);
+                if (!(fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl | O_NONBLOCK);
+                char junk[64];
+                while (ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)(uintptr_t)junk, sizeof junk) > 0) { }
+                if (!(fl & O_NONBLOCK)) fcntl(fd, F_SETFL, fl);
+            }
+            pthread_mutex_unlock(&g_in_lock);
+            return (long)n;
+        }
+        pthread_mutex_unlock(&g_in_lock);
+        /* Nothing queued: wait on the pipe (or return EAGAIN if O_NONBLOCK).
+           Never return 0 (EOF) -- GLib aborts with "inotify unexpectedly hit eof"! */
+        char junk[64];
+        long r = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)(uintptr_t)junk, sizeof junk);
+        if (r < 0) return r;
+        if (r == 0) return -35 /* EAGAIN (Darwin) */;
+        /* If a stale wake-up byte arrived while queue was empty and fd is
+           non-blocking, return EAGAIN instead of spinning or returning 0. */
+        if (fcntl(fd, F_GETFL, 0) & O_NONBLOCK) {
+            pthread_mutex_lock(&g_in_lock);
+            in_inst *in2 = inst_of(fd);
+            size_t qn2 = in2 ? in2->qn : 0;
+            pthread_mutex_unlock(&g_in_lock);
+            if (qn2 == 0) return -35 /* EAGAIN (Darwin) */;
+        }
     }
-    size_t n = in->qn < len ? in->qn : len;
-    /* Linux returns whole events; a short buffer gets everything up to it. */
-    memcpy(buf, in->q, n);
-    memmove(in->q, in->q + n, in->qn - n);
-    in->qn -= n;
-    if (in->qn == 0) {                 /* drain the "readable" byte */
-        char b;
-        ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)(uintptr_t)&b, 1);
-    }
-    pthread_mutex_unlock(&g_in_lock);
-    return (long)n;
 }
 
 void ilx_inotify_closed(int fd)

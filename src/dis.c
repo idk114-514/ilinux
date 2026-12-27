@@ -22,6 +22,20 @@
 
 #include <string.h>
 
+#ifdef __aarch64__
+/* ARM64 instructions are fixed 32-bit; loader.c scans 4-byte words directly. */
+int ilx_is_prefix_byte(unsigned char b) { (void)b; return 0; }
+int ilx_decode(const unsigned char *p, size_t n, unsigned *len, int *is_syscall, int *fs_prefix_at)
+{
+    if (n < 4) return -1;
+    uint32_t w;
+    memcpy(&w, p, 4);
+    *len = 4;
+    *is_syscall = (w == 0xd4000001u);
+    *fs_prefix_at = ((w & 0xffffffe0u) == 0xd53bd040u) ? 0 : -1;
+    return 0;
+}
+#else
 #include "hde/hde64.h"
 
 /* Every prefix byte an instruction may start with.  Used to find the FS prefix
@@ -73,3 +87,4 @@ int ilx_decode(const unsigned char *p, size_t n, unsigned *len, int *is_syscall,
     }
     return 0;
 }
+#endif

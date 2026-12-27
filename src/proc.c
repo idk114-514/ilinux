@@ -22,6 +22,7 @@
 #include <string.h>
 #include <strings.h>
 #include <unistd.h>
+#include <signal.h>
 #include <fcntl.h>
 #include <errno.h>
 #include <time.h>
@@ -30,7 +31,9 @@
 #include <sys/sysctl.h>
 #include <sys/resource.h>
 #include <mach/mach.h>
-#include <libproc.h>
+#include <mach/mach_time.h>
+#include <mach-o/dyld.h>
+#include "ios_compat.h"
 #include <sys/utsname.h>
 #include <dirent.h>
 
@@ -91,6 +94,34 @@ void ilx_host_mem(uint64_t *total, uint64_t *free_kb, uint64_t *avail_kb)
     ilx_host_vm(total, free_kb, avail_kb, &a, &i, &w);
 }
 
+static uint64_t proc_footprint_kb(long pid);
+static uint64_t ilx_guest_total_footprint_kb(void);
+
+/* Configured Linux guest memory ceiling (bytes), or 0 for full host RAM.
+   Controlled via ILX_MEM_LIMIT_MB (0 = unlimited).  Defaults to ~1/3 host RAM
+   on iOS (1280 MB on 4 GB iPhone) so Linux apps like Firefox size their caches
+   and GC for a mobile footprint instead of assuming 4 GB dedicated RAM. */
+static uint64_t ilx_mem_limit_bytes(uint64_t host_total)
+{
+    const char *env = getenv("ILX_MEM_LIMIT_MB");
+    if (env && env[0]) {
+        long mb = strtol(env, NULL, 10);
+        if (mb <= 0) return 0;
+        uint64_t bytes = (uint64_t)mb * 1024ULL * 1024ULL;
+        return (host_total && bytes > host_total) ? host_total : bytes;
+    }
+#ifdef ILX_IOS
+    if (host_total > 0) {
+        uint64_t def_mb = (host_total / (1024ULL * 1024ULL)) / 3;
+        if (def_mb < 1024) def_mb = 1024;
+        if (def_mb > 2048) def_mb = 2048;
+        uint64_t bytes = def_mb * 1024ULL * 1024ULL;
+        return bytes < host_total ? bytes : host_total;
+    }
+#endif
+    return 0;
+}
+
 /* The full Darwin picture: /proc/meminfo needs more than three numbers to be
    self-consistent (the old Active was a copy of MemAvailable and Cached was
    Total-Available, so Free+Cached said nothing). */
@@ -113,12 +144,34 @@ void ilx_host_vm(uint64_t *total, uint64_t *free_kb, uint64_t *avail_kb,
     vm_size_t page = 4096;
     host_page_size(mach_host_self(), &page);
     uint64_t kb = (uint64_t)page / 1024;
-    *total = memsize;
-    *free_kb  = free_pages * kb;
-    *inactive_kb = (inactive + speculative) * kb;
-    *avail_kb = (free_pages + inactive + speculative) * kb;
-    *active_kb = active * kb;
-    *wired_kb = wire * kb;
+    uint64_t host_free_kb = free_pages * kb;
+    uint64_t host_inact_kb = (inactive + speculative) * kb;
+    uint64_t host_avail_kb = host_free_kb + host_inact_kb;
+    uint64_t host_act_kb = active * kb;
+    uint64_t host_wired_kb = wire * kb;
+
+    uint64_t lim = ilx_mem_limit_bytes(memsize);
+    if (lim > 0 && lim < memsize) {
+        uint64_t lim_kb = lim / 1024;
+        uint64_t used_kb = ilx_guest_total_footprint_kb();
+        if (used_kb > lim_kb) used_kb = lim_kb;
+        uint64_t rem_kb = lim_kb - used_kb;
+        uint64_t eff_avail = (host_avail_kb < rem_kb) ? host_avail_kb : rem_kb;
+        uint64_t eff_free  = (host_free_kb < eff_avail) ? host_free_kb : eff_avail;
+        *total       = lim;
+        *free_kb     = eff_free;
+        *avail_kb    = eff_avail;
+        *active_kb   = used_kb;
+        *inactive_kb = (eff_avail > eff_free) ? (eff_avail - eff_free) : 0;
+        *wired_kb    = 0;
+        return;
+    }
+    *total       = memsize;
+    *free_kb     = host_free_kb;
+    *inactive_kb = host_inact_kb;
+    *avail_kb    = host_avail_kb;
+    *active_kb   = host_act_kb;
+    *wired_kb    = host_wired_kb;
 }
 
 static void host_cpu_model(char *out, size_t n)
@@ -185,19 +238,37 @@ typedef struct {
     char comm[64];
 } pinfo;
 
-/* Resident/virtual size of any process owned by this user (libproc knows; a
-   task port would need privileges). */
-static void proc_sizes(long pid, uint64_t *vsize, uint64_t *rss_pages)
+static uint64_t mach_ticks_to_ms(uint64_t ticks)
 {
-    struct proc_taskinfo ti;
-    *vsize = 0; *rss_pages = 0;
-    if (proc_pidinfo((int)pid, PROC_PIDTASKINFO, 0, &ti, sizeof ti) == (int)sizeof ti) {
-        *vsize = ti.pti_virtual_size;
-        *rss_pages = ti.pti_resident_size / 4096;
+    static mach_timebase_info_data_t tb;
+    if (!tb.denom) mach_timebase_info(&tb);
+    if (!tb.denom) return ticks / 1000000ULL;
+    return (ticks / tb.denom) * tb.numer / 1000000ULL +
+           ((ticks % tb.denom) * tb.numer / tb.denom) / 1000000ULL;
+}
+
+/* Resident/virtual size + CPU user/system time of any process owned by this user. */
+static void proc_task_stats(long pid, uint64_t *vsize, uint64_t *rss_pages,
+                            uint64_t *utime_ms, uint64_t *stime_ms)
+{
+    struct ilx_proc_taskinfo ti;
+    if (vsize) *vsize = 0;
+    if (rss_pages) *rss_pages = 0;
+    if (proc_pidinfo((int)pid, ILX_PROC_PIDTASKINFO, 0, &ti, sizeof ti) == (int)sizeof ti) {
+        if (vsize)     *vsize = ti.pti_virtual_size;
+        /* /proc/<pid>/stat and statm report RSS in guest pages (ILX_PAGE_SIZE =
+           16 KB on arm64, 4 KB on x86_64).  Dividing by 4096 on arm64 inflated
+           Task Manager / htop / ps RSS by 4x! */
+        if (rss_pages) *rss_pages = ti.pti_resident_size / ILX_PAGE_SIZE;
+        if (utime_ms)  *utime_ms = mach_ticks_to_ms(ti.pti_total_user);
+        if (stime_ms)  *stime_ms = mach_ticks_to_ms(ti.pti_total_system);
     }
 }
 
-static void proc_sizes(long pid, uint64_t *vsize, uint64_t *rss_pages);
+static void proc_sizes(long pid, uint64_t *vsize, uint64_t *rss_pages)
+{
+    proc_task_stats(pid, vsize, rss_pages, NULL, NULL);
+}
 
 static void self_info(pinfo *pi)
 {
@@ -239,9 +310,9 @@ static void self_info(pinfo *pi)
 /* Bytes of a NUL-separated vector, ending with an extra NUL. */
 static void put_vector(buf *b, char **v)
 {
-    if (!v) { bput(b, "", 1); return; }
+    if (!v) return;
+    /* Linux: each argument NUL-terminated, and nothing after the last one. */
     for (int i = 0; v[i]; i++) { bput(b, v[i], strlen(v[i])); bput(b, "", 1); }
-    bput(b, "", 1);
 }
 
 /* ------------------------------------------------------ process list ---- */
@@ -267,6 +338,7 @@ static int proc_list(plist_ent *out, int max)
 
     int cnt = 0;
     for (int i = 0; i < n && cnt < max; i++) {
+        if (kp[i].kp_proc.p_stat == SZOMB) continue;
         const char *name = kp[i].kp_proc.p_comm;
         if (strcmp(name, mename) != 0) continue;
         out[cnt].pid = (long)kp[i].kp_proc.p_pid;
@@ -284,6 +356,109 @@ int ilx_proc_count(void)
     return proc_list(pl, 512);
 }
 
+/* Exact XNU physical footprint (the ledger iOS Jetsam tracks), with fallback
+   to resident_size when proc_pid_rusage is unavailable. */
+static uint64_t proc_footprint_kb(long pid)
+{
+    typedef int (*ppr_fn)(int, int, rusage_info_t *);
+    static ppr_fn fn = NULL;
+    static int resolved = 0;
+    if (!resolved) {
+        fn = (ppr_fn)dlsym(RTLD_DEFAULT, "proc_pid_rusage");
+        resolved = 1;
+    }
+    if (fn) {
+        struct rusage_info_v2 ri;
+        memset(&ri, 0, sizeof ri);
+        if (fn((int)pid, RUSAGE_INFO_V2, (rusage_info_t *)&ri) == 0)
+            return ri.ri_phys_footprint / 1024ULL;
+    }
+    uint64_t vsz = 0, rss_pages = 0;
+    proc_sizes(pid, &vsz, &rss_pages);
+    return rss_pages * (ILX_PAGE_SIZE / 1024ULL);
+}
+
+static uint64_t ilx_guest_total_footprint_kb(void)
+{
+    plist_ent pl[512];
+    int n = proc_list(pl, 512);
+    uint64_t sum = 0;
+    for (int i = 0; i < n; i++) sum += proc_footprint_kb(pl[i].pid);
+    return sum;
+}
+
+/* Per-PID oom_score_adj backing file in /tmp/.ilx-oom-<pid> (and legacy
+   oom_adj in /tmp/.ilx-oom-adj-<pid>) so Firefox/sshd writes are visible to
+   both /proc/<pid>/oom_score* readers and iLinux.app's userland OOM killer. */
+static int oom_backing_path(long pid, int legacy, char *host, size_t cap)
+{
+    char g[64];
+    snprintf(g, sizeof g, legacy ? "/tmp/.ilx-oom-adj-%ld" : "/tmp/.ilx-oom-%ld", pid);
+    return ilx_fs_path(g, host, cap);
+}
+
+static int oom_read_adj(long pid)
+{
+    char host[2048], buf_s[64];
+    if (oom_backing_path(pid, 0, host, sizeof host) == 0) {
+        int fd = open(host, O_RDONLY);
+        if (fd >= 0) {
+            ssize_t n = read(fd, buf_s, sizeof buf_s - 1);
+            close(fd);
+            if (n > 0) {
+                buf_s[n] = 0;
+                long v = strtol(buf_s, NULL, 10);
+                if (v < -1000) v = -1000;
+                if (v >  1000) v =  1000;
+                return (int)v;
+            }
+        }
+    }
+    if (oom_backing_path(pid, 1, host, sizeof host) == 0) {
+        int fd = open(host, O_RDONLY);
+        if (fd >= 0) {
+            ssize_t n = read(fd, buf_s, sizeof buf_s - 1);
+            close(fd);
+            if (n > 0) {
+                buf_s[n] = 0;
+                long v = strtol(buf_s, NULL, 10);
+                if (v <= -17) return -1000;
+                long adj = (v * 1000) / 17;
+                if (adj < -1000) adj = -1000;
+                if (adj >  1000) adj =  1000;
+                return (int)adj;
+            }
+        }
+    }
+    return 0;
+}
+
+static int oom_compute_score(long pid)
+{
+    int adj = oom_read_adj(pid);
+    if (adj <= -1000) return 0;
+    uint64_t total = 0, fkb = 0, akb = 0;
+    ilx_host_mem(&total, &fkb, &akb);
+    uint64_t tkb = total / 1024ULL;
+    if (tkb < 1024) tkb = 1024;
+    uint64_t fp = proc_footprint_kb(pid);
+    int64_t score = (int64_t)((fp * 1000ULL) / tkb) + (int64_t)adj;
+    if (score < 1) score = 1;
+    if (score > 1000) score = 1000;
+    return (int)score;
+}
+
+void ilx_proc_kill_all_others(void)
+{
+    plist_ent pl[512];
+    int n = proc_list(pl, 512);
+    pid_t me = getpid();
+    for (int i = 0; i < n; i++) {
+        if (pl[i].pid > 1 && (pid_t)pl[i].pid != me)
+            kill((pid_t)pl[i].pid, SIGKILL);
+    }
+}
+
 /* The guest's argv for another one of our processes: the real command line is
    [ilinux, <host path>, guest args...], so drop the first two and turn the host
    path back into the guest path it came from. */
@@ -297,11 +472,20 @@ static void guest_cmdline(long pid, buf *b)
        The real command line is [ilinux, <host path>, guest args...], so argv[0]
        and argv[1] are ours and the rest is what the guest asked for -- with the
        host path turned back into the guest path it stands for. */
-    size_t sz = 64 * 1024;
-    char *args = calloc(1, sz);
-    if (!args) return;
+    size_t cap = 64 * 1024;
+    char *args = NULL;
+    size_t sz = 0;
     int mib[3] = { CTL_KERN, KERN_PROCARGS2, (int)pid };
-    if (sysctl(mib, 3, args, &sz, NULL, 0) != 0 || sz < sizeof(int)) { free(args); return; }
+    for (;;) {
+        free(args);
+        args = calloc(1, cap);
+        if (!args) return;
+        sz = cap;
+        if (sysctl(mib, 3, args, &sz, NULL, 0) == 0 && sz >= sizeof(int)) break;
+        /* Too small a buffer for a long argv (e.g. 1002 arguments): grow. */
+        if (cap >= 4 * 1024 * 1024) { free(args); return; }
+        cap *= 2;
+    }
 
     int argc = 0;
     memcpy(&argc, args, sizeof argc);
@@ -312,15 +496,19 @@ static void guest_cmdline(long pid, buf *b)
     p += strnlen(p, (size_t)(end - p)) + 1;      /* exec path */
     while (p < end && !*p) p++;                  /* padding   */
 
-    const char *root = ilx_fs_root();
-    size_t rl = root ? strlen(root) : 0;
     for (int i = 0; i < argc && p < end; i++) {
         size_t len = strnlen(p, (size_t)(end - p));
         if (i == 0) {
             /* argv[0] is ilinux itself */
         } else if (i == 1) {
+            char gbuf[2048];
             const char *show = p;
-            if (rl && strncmp(p, root, rl) == 0 && p[rl] == '/') show = p + rl;
+            if (p[0] == '/') {
+                ilx_fs_guest_path(p, gbuf, sizeof gbuf);
+                /* Only substitute when p was a host rootfs path (not already a guest path like /bin/sh). */
+                if (strncmp(gbuf, "/host/", 6) != 0 && strcmp(gbuf, "/host") != 0)
+                    show = gbuf;
+            }
             bput(b, show, strlen(show));
             bput(b, "", 1);
         } else {
@@ -367,11 +555,20 @@ static int proc_is_ours(long pid)
 static void guest_comm(long pid, char *out, size_t n)
 {
     out[0] = 0;
-    size_t sz = 64 * 1024;
-    char *args = calloc(1, sz);
-    if (!args) return;
+    size_t cap = 64 * 1024;
+    char *args = NULL;
+    size_t sz = 0;
     int mib[3] = { CTL_KERN, KERN_PROCARGS2, (int)pid };
-    if (sysctl(mib, 3, args, &sz, NULL, 0) != 0 || sz < sizeof(int)) { free(args); return; }
+    for (;;) {
+        free(args);
+        args = calloc(1, cap);
+        if (!args) return;
+        sz = cap;
+        if (sysctl(mib, 3, args, &sz, NULL, 0) == 0 && sz >= sizeof(int)) break;
+        /* Too small a buffer for a long argv (e.g. 1002 arguments): grow. */
+        if (cap >= 4 * 1024 * 1024) { free(args); return; }
+        cap *= 2;
+    }
     int argc = 0;
     memcpy(&argc, args, sizeof argc);
     if (argc < 2 || argc > 4096) { free(args); return; }
@@ -401,7 +598,12 @@ static void tty_name(int fd, char *out, size_t n)
         if (S_ISFIFO(st.st_mode)) { snprintf(out, n, "pipe:[%d]", fd); return; }
     }
     char path[1024];
-    if (fcntl(fd, F_GETPATH, path) == 0) { snprintf(out, n, "%s", path); return; }
+    if (fcntl(fd, F_GETPATH, path) == 0) {
+        int ptyn = ilx_pty_num_for(path);
+        if (ptyn >= 0) { snprintf(out, n, "/dev/pts/%d", ptyn); return; }
+        ilx_fs_guest_path(path, out, n);
+        return;
+    }
     snprintf(out, n, "/dev/fd/%d", fd);
 }
 
@@ -442,6 +644,7 @@ static void gen_meminfo(buf *b)
 
 /* Darwin names CPU features in its own spelling; Linux users (glibc ifunc,
    lscpu, OpenMP) look for these.  Order in the output does not matter. */
+#ifndef __aarch64__
 static const struct { const char *apple, *lin; } g_feat[] = {
     { "FPU", "fpu" }, { "VME", "vme" }, { "DE", "de" }, { "PSE", "pse" },
     { "TSC", "tsc" }, { "MSR", "msr" }, { "PAE", "pae" }, { "MCE", "mce" },
@@ -518,7 +721,205 @@ static void feat_parse(char names[][32], int *n, const char *list)
             if (!strcasecmp(p, g_feat[i].apple)) { feat_add(names, n, g_feat[i].lin); break; }
     }
 }
+#endif
 
+#ifdef __aarch64__
+/*
+ * Dynamic Apple Silicon / Darwin ARM64 feature detection -> Linux HWCAP / HWCAP2
+ * and /proc/cpuinfo "Features".  Every bit is queried at runtime via sysctlbyname
+ * (no chip model hardcoding), so newer Silicon (M2/M3/M4+ with BF16/I8MM/AFP/...)
+ * automatically exposes its supported EL0 ISA extensions.
+ *
+ * Intentionally omitted:
+ *   - HWCAP_CPUID (bit 11): XNU does not emulate EL0 `mrs id_aa64*_el1` traps.
+ *   - PACA/PACG (bits 30-31), BTI, MTE, SME: require kernel ABI/page-table state.
+ */
+typedef struct {
+    const char *sysctl1;     /* modern macOS 12+ hw.optional.arm.FEAT_* key */
+    const char *sysctl2;     /* legacy macOS 11 fallback key (or NULL)      */
+    int         which;       /* 1 = AT_HWCAP, 2 = AT_HWCAP2                 */
+    int         bit;         /* Linux bit position                          */
+    const char *name;        /* /proc/cpuinfo Features token                */
+} arm64_cap_entry;
+
+static const arm64_cap_entry g_arm64_caps[] = {
+    { "hw.optional.floatingpoint",      NULL,                              1,  0, "fp"       },
+    { "hw.optional.AdvSIMD",            "hw.optional.neon",                1,  1, "asimd"    },
+    { "hw.optional.arm.FEAT_AES",       NULL,                              1,  3, "aes"      },
+    { "hw.optional.arm.FEAT_PMULL",     NULL,                              1,  4, "pmull"    },
+    { "hw.optional.arm.FEAT_SHA1",      NULL,                              1,  5, "sha1"     },
+    { "hw.optional.arm.FEAT_SHA256",    NULL,                              1,  6, "sha2"     },
+    { "hw.optional.arm.FEAT_CRC32",     "hw.optional.armv8_crc32",         1,  7, "crc32"    },
+    { "hw.optional.arm.FEAT_LSE",       "hw.optional.armv8_1_atomics",     1,  8, "atomics"  },
+    { "hw.optional.arm.FEAT_FP16",      "hw.optional.neon_fp16",           1,  9, "fphp"     },
+    { "hw.optional.arm.FEAT_FP16",      "hw.optional.neon_fp16",           1, 10, "asimdhp"  },
+    { "hw.optional.arm.FEAT_RDM",       NULL,                              1, 12, "asimdrdm" },
+    { "hw.optional.arm.FEAT_JSCVT",     NULL,                              1, 13, "jscvt"    },
+    { "hw.optional.arm.FEAT_FCMA",      NULL,                              1, 14, "fcma"     },
+    { "hw.optional.arm.FEAT_LRCPC",     NULL,                              1, 15, "lrcpc"    },
+    { "hw.optional.arm.FEAT_DPB",       NULL,                              1, 16, "dcpop"    },
+    { "hw.optional.arm.FEAT_SHA3",      "hw.optional.armv8_2_sha3",        1, 17, "sha3"     },
+    { "hw.optional.arm.FEAT_DotProd",   NULL,                              1, 20, "asimddp"  },
+    { "hw.optional.arm.FEAT_SHA512",    "hw.optional.armv8_2_sha512",      1, 21, "sha512"   },
+    { "hw.optional.arm.FEAT_FHM",       "hw.optional.armv8_2_fhm",         1, 23, "asimdfhm" },
+    { "hw.optional.arm.FEAT_DIT",       NULL,                              1, 24, "dit"      },
+    { "hw.optional.arm.FEAT_LSE2",      NULL,                              1, 25, "uscat"    },
+    { "hw.optional.arm.FEAT_LRCPC2",    NULL,                              1, 26, "ilrcpc"   },
+    { "hw.optional.arm.FEAT_FlagM",     NULL,                              1, 27, "flagm"    },
+    { "hw.optional.arm.FEAT_SSBS",      NULL,                              1, 28, "ssbs"     },
+    { "hw.optional.arm.FEAT_SB",        NULL,                              1, 29, "sb"       },
+    { "hw.optional.arm.FEAT_DPB2",      NULL,                              2,  0, "dcpodp"   },
+    { "hw.optional.arm.FEAT_FlagM2",    NULL,                              2,  7, "flagm2"   },
+    { "hw.optional.arm.FEAT_FRINTTS",   NULL,                              2,  8, "frint"    },
+    { "hw.optional.arm.FEAT_I8MM",      NULL,                              2, 13, "i8mm"     },
+    { "hw.optional.arm.FEAT_BF16",      NULL,                              2, 14, "bf16"     },
+    { "hw.optional.arm.FEAT_AFP",       NULL,                              2, 20, "afp"      },
+    { "hw.optional.arm.FEAT_RPRES",     NULL,                              2, 21, "rpres"    },
+};
+
+static int arm64_has_cap(const arm64_cap_entry *c)
+{
+    if (c->sysctl1 && sysctl_int(c->sysctl1, 0) > 0) return 1;
+    if (c->sysctl2 && sysctl_int(c->sysctl2, 0) > 0) return 1;
+    return 0;
+}
+
+void ilx_arm64_hwcaps(uint64_t *hwcap, uint64_t *hwcap2)
+{
+    static int probed;
+    static uint64_t c1, c2;
+    if (!probed) {
+        c1 = 0x3ULL; /* FP | ASIMD are mandatory in ARMv8-A */
+        c2 = 0;
+        for (size_t i = 0; i < sizeof g_arm64_caps / sizeof g_arm64_caps[0]; i++) {
+            if (arm64_has_cap(&g_arm64_caps[i])) {
+                if (g_arm64_caps[i].which == 1) c1 |= (1ULL << g_arm64_caps[i].bit);
+                else                            c2 |= (1ULL << g_arm64_caps[i].bit);
+            }
+        }
+        probed = 1;
+    }
+    if (hwcap)  *hwcap  = c1;
+    if (hwcap2) *hwcap2 = c2;
+}
+
+static void apple_arm64_cpu_ids(uint32_t *e_part, uint32_t *p_part, char *hw_name, size_t hw_cap)
+{
+    uint32_t fam = 0;
+    size_t fsz = sizeof fam;
+    sysctlbyname("hw.cpufamily", &fam, &fsz, NULL, 0);
+
+    char mach[64] = "";
+    sysctl_str("hw.machine", mach, sizeof mach, "");
+    int is_mobile = (strncmp(mach, "iPhone", 6) == 0 || strncmp(mach, "iPad", 4) == 0 ||
+                     strncmp(mach, "iPod", 4) == 0);
+
+    uint32_t ep = 0x030, pp = 0x031;
+    const char *chip = NULL;
+    char brand[128] = "";
+    size_t bsz = sizeof brand;
+    if (sysctlbyname("machdep.cpu.brand_string", brand, &bsz, NULL, 0) != 0) brand[0] = 0;
+
+    switch (fam) {
+    case 0x37a09642U: ep = 0x004; pp = 0x005; chip = "Apple A9"; break;              /* Twister */
+    case 0x92fb37c8U: ep = 0x006; pp = 0x007; chip = "Apple A10 Fusion"; break;      /* Hurricane/Zephyr */
+    case 0xe81e7ef6U: ep = 0x009; pp = 0x008; chip = "Apple A11 Bionic"; break;      /* Mistral(E)/Monsoon(P) */
+    case 0x07d34b9fU: ep = 0x00c; pp = 0x00b; chip = "Apple A12 Bionic"; break;      /* Tempest(E)/Vortex(P) */
+    case 0x462504d2U: ep = 0x011; pp = 0x010; chip = "Apple A12X/A12Z Bionic"; break;
+    case 0x573b5eecU: ep = 0x013; pp = 0x012; chip = "Apple A13 Bionic"; break;      /* Thunder(E)/Lightning(P) */
+    case 0x1b588bb3U: /* Icestorm(E) / Firestorm(P) (A14 / M1 / M1 Pro / M1 Max) */
+        if (is_mobile) {
+            ep = 0x020; pp = 0x021; chip = "Apple A14 Bionic";
+        } else if (strstr(brand, "Max") || strstr(brand, "Ultra")) {
+            ep = 0x028; pp = 0x029; chip = "Apple M1 Max";
+        } else if (strstr(brand, "Pro")) {
+            ep = 0x024; pp = 0x025; chip = "Apple M1 Pro";
+        } else {
+            ep = 0x022; pp = 0x023; chip = "Apple M1";
+        }
+        break;
+    case 0xda33d83dU: /* Blizzard(E) / Avalanche(P) (A15 / M2 / M2 Pro / M2 Max) */
+        if (is_mobile) {
+            ep = 0x030; pp = 0x031; chip = "Apple A15 Bionic";
+        } else if (strstr(brand, "Max") || strstr(brand, "Ultra")) {
+            ep = 0x038; pp = 0x039; chip = "Apple M2 Max";
+        } else if (strstr(brand, "Pro")) {
+            ep = 0x034; pp = 0x035; chip = "Apple M2 Pro";
+        } else {
+            ep = 0x032; pp = 0x033; chip = "Apple M2";
+        }
+        break;
+    case 0x8765edeaU: ep = 0x036; pp = 0x037; chip = "Apple A16 Bionic"; break;      /* Sawtooth(E)/Everest(P) */
+    case 0x72015832U: ep = 0x03a; pp = 0x03b; chip = "Apple A17 Pro"; break;         /* Coll */
+    case 0xfa33415eU: ep = 0x048; pp = 0x049; chip = "Apple M3"; break;              /* Ibiza */
+    case 0x5f4dea93U: ep = 0x04a; pp = 0x04b; chip = "Apple M3 Max"; break;          /* Lobos */
+    case 0x72015833U: ep = 0x04c; pp = 0x04d; chip = "Apple M3 Pro"; break;          /* Palma */
+    case 0x6f5129acU: ep = 0x058; pp = 0x059; chip = "Apple M4"; break;              /* Donan */
+    case 0x17d5b93aU: ep = 0x05a; pp = 0x05b; chip = "Apple M4 Max/Pro"; break;      /* Brava */
+    default:
+        ep = 0x022; pp = 0x023;
+        break;
+    }
+    *e_part = ep;
+    *p_part = pp;
+    if (hw_name && hw_cap > 0) {
+        if (brand[0]) {
+            snprintf(hw_name, hw_cap, "%s", brand);
+        } else if (chip) {
+            if (mach[0]) snprintf(hw_name, hw_cap, "%s (%s)", chip, mach);
+            else         snprintf(hw_name, hw_cap, "%s", chip);
+        } else {
+            host_cpu_model(hw_name, hw_cap);
+        }
+    }
+}
+
+static void gen_cpuinfo(buf *b, int ncpu)
+{
+    char model[256];
+    uint32_t e_part = 0x028, p_part = 0x029;
+    apple_arm64_cpu_ids(&e_part, &p_part, model, sizeof model);
+    int n_ecores = sysctl_int("hw.perflevel1.logicalcpu", 0);
+    int n_pcores = sysctl_int("hw.perflevel0.logicalcpu", 0);
+    if (n_ecores <= 0 && n_pcores <= 0) {
+        /* Fallback: treat all cores as performance cores */
+        n_ecores = 0;
+        n_pcores = ncpu;
+    }
+
+    uint64_t hc1 = 0, hc2 = 0;
+    ilx_arm64_hwcaps(&hc1, &hc2);
+    uint64_t cntfrq = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(cntfrq));
+    double bogomips = cntfrq ? (2.0 * (double)cntfrq / 1000000.0) : 48.0;
+
+    char feat_line[1024];
+    size_t flen = 0;
+    feat_line[0] = 0;
+    for (size_t i = 0; i < sizeof g_arm64_caps / sizeof g_arm64_caps[0]; i++) {
+        uint64_t mask = (g_arm64_caps[i].which == 1) ? hc1 : hc2;
+        if (mask & (1ULL << g_arm64_caps[i].bit)) {
+            int n = snprintf(feat_line + flen, sizeof feat_line - flen,
+                             "%s%s", flen ? " " : "", g_arm64_caps[i].name);
+            if (n > 0 && flen + (size_t)n < sizeof feat_line) flen += (size_t)n;
+        }
+    }
+
+    for (int i = 0; i < ncpu; i++) {
+        uint32_t part = (i < n_ecores) ? e_part : p_part;
+        bprintf(b, "processor\t: %d\n", i);
+        bprintf(b, "model name\t: %s\n", model);
+        bprintf(b, "BogoMIPS\t: %.2f\n", bogomips);
+        bprintf(b, "Features\t: %s\n", feat_line);
+        bprintf(b, "CPU implementer\t: 0x61\n");
+        bprintf(b, "CPU architecture: 8\n");
+        bprintf(b, "CPU variant\t: 0x0\n");
+        bprintf(b, "CPU part\t: 0x%03x\n", part);
+        bprintf(b, "CPU revision\t: 0\n\n");
+    }
+    bprintf(b, "Hardware\t: %s\n", model);
+}
+#else
 static void gen_cpuinfo(buf *b, int ncpu)
 {
     char model[256], vendor[64], features[1024] = "", extfeatures[1024] = "";
@@ -579,6 +980,7 @@ static void gen_cpuinfo(buf *b, int ncpu)
         bprintf(b, "\n");
     }
 }
+#endif
 
 static void gen_uptime(buf *b)
 {
@@ -625,16 +1027,51 @@ static void gen_mounts(buf *b, int mountinfo)
 
 static void gen_stat(buf *b)
 {
-    int ncpu = host_ncpu();
-    for (int i = 0; i < ncpu; i++)
-        bprintf(b, "cpu%d  100 0 100 10000 0 0 0 0 0 0\n", i);
-    bprintf(b, "cpu  100 0 100 10000 0 0 0 0 0 0\n");
+    /* Real per-core and aggregate CPU ticks from Mach host_processor_info
+       (Darwin CPU_STATE_* ticks are 100 Hz = Linux USER_HZ).  Standard Linux
+       format puts the aggregate "cpu " line FIRST, followed by cpu0..cpuN. */
+    natural_t num_cpus = 0;
+    processor_info_array_t cpu_info = NULL;
+    mach_msg_type_number_t msg_cnt = 0;
+    if (host_processor_info(mach_host_self(), PROCESSOR_CPU_LOAD_INFO,
+                            &num_cpus, &cpu_info, &msg_cnt) == KERN_SUCCESS &&
+        cpu_info && num_cpus > 0) {
+        processor_cpu_load_info_t load = (processor_cpu_load_info_t)cpu_info;
+        uint64_t su = 0, sn = 0, ss = 0, si = 0;
+        for (natural_t i = 0; i < num_cpus; i++) {
+            su += load[i].cpu_ticks[CPU_STATE_USER];
+            sn += load[i].cpu_ticks[CPU_STATE_NICE];
+            ss += load[i].cpu_ticks[CPU_STATE_SYSTEM];
+            si += load[i].cpu_ticks[CPU_STATE_IDLE];
+        }
+        bprintf(b, "cpu  %llu %llu %llu %llu 0 0 0 0 0 0\n",
+                (unsigned long long)su, (unsigned long long)sn,
+                (unsigned long long)ss, (unsigned long long)si);
+        for (natural_t i = 0; i < num_cpus; i++) {
+            bprintf(b, "cpu%u %u %u %u %u 0 0 0 0 0 0\n",
+                    (unsigned)i,
+                    (unsigned)load[i].cpu_ticks[CPU_STATE_USER],
+                    (unsigned)load[i].cpu_ticks[CPU_STATE_NICE],
+                    (unsigned)load[i].cpu_ticks[CPU_STATE_SYSTEM],
+                    (unsigned)load[i].cpu_ticks[CPU_STATE_IDLE]);
+        }
+        vm_deallocate(mach_task_self(), (vm_address_t)cpu_info,
+                      (vm_size_t)msg_cnt * sizeof(integer_t));
+    } else {
+        int ncpu = host_ncpu();
+        bprintf(b, "cpu  100 0 100 10000 0 0 0 0 0 0\n");
+        for (int i = 0; i < ncpu; i++)
+            bprintf(b, "cpu%d 100 0 100 10000 0 0 0 0 0 0\n", i);
+    }
     /* btime is what ps uses to turn starttime (ticks since boot) into a
        wall-clock START: leaving it 0 makes every process start in 1970. */
     int64_t up_s, up_ns;
     ilx_clock_monotonic(&up_s, &up_ns);
     long btime = (long)time(NULL) - (long)up_s;
-    bprintf(b, "intr 0\nctxt 0\nbtime %ld\nprocesses 1\nprocs_running 1\nprocs_blocked 0\n", btime);
+    int nproc = ilx_proc_count();
+    if (nproc < 1) nproc = 1;
+    bprintf(b, "intr 0\nctxt 0\nbtime %ld\nprocesses %d\nprocs_running 1\nprocs_blocked 0\n",
+            btime, nproc);
     bprintf(b, "softirq 0 0 0 0 0 0 0 0 0 0 0\n");
 }
 
@@ -668,7 +1105,7 @@ static void pinfo_for(long pid, pinfo *pi)
         guest_comm(pid, gc, sizeof gc);
         if (gc[0]) snprintf(pi->comm, sizeof pi->comm, "%s", gc);
     }
-    proc_sizes(pid, &pi->vsize, &pi->rss_pages);
+    proc_task_stats(pid, &pi->vsize, &pi->rss_pages, &pi->utime_ms, &pi->stime_ms);
 }
 
 static void gen_self_stat(buf *b, long pid)
@@ -698,8 +1135,8 @@ static void gen_self_statm(buf *b, long pid)
     pinfo pi;
     pinfo_for(pid, &pi);
     bprintf(b, "%llu %llu %llu 0 %llu 0 0\n",
-            (unsigned long long)(pi.vsize / 4096), (unsigned long long)pi.rss_pages,
-            (unsigned long long)(pi.vsize / 4096), (unsigned long long)pi.rss_pages);
+            (unsigned long long)(pi.vsize / ILX_PAGE_SIZE), (unsigned long long)pi.rss_pages,
+            (unsigned long long)(pi.vsize / ILX_PAGE_SIZE), (unsigned long long)pi.rss_pages);
 }
 
 static void gen_self_status(buf *b, long pid, int self)
@@ -727,7 +1164,7 @@ static void gen_self_status(buf *b, long pid, int self)
     bprintf(b, "FDSize:\t256\n");
     bprintf(b, "VmPeak:\t%8llu kB\n", (unsigned long long)(pi.vsize / 1024));
     bprintf(b, "VmSize:\t%8llu kB\n", (unsigned long long)(pi.vsize / 1024));
-    bprintf(b, "VmRSS:\t%8llu kB\n", (unsigned long long)(pi.rss_pages * 4));
+    bprintf(b, "VmRSS:\t%8llu kB\n", (unsigned long long)(pi.rss_pages * (ILX_PAGE_SIZE / 1024)));
     bprintf(b, "Threads:\t1\n");
     bprintf(b, "SigQ:\t0/1024\n");
     bprintf(b, "SigPnd:\t%016llx\n", 0ULL);
@@ -768,7 +1205,7 @@ static void gen_self_status(buf *b, long pid, int self)
  * multiprocessing's resource_tracker all read this file and draw conclusions
  * from it, so a plausible-looking three-line answer is worse than useless.
  */
-#define ILX_MAPS_MAX 512
+#define ILX_MAPS_MAX 2048
 
 typedef struct {
     uint64_t lo, hi;
@@ -779,6 +1216,33 @@ typedef struct {
 
 static ilx_map g_maps[ILX_MAPS_MAX];
 static int     g_maps_n;
+static volatile int g_maps_lock;
+
+static inline void maps_lock(void)
+{
+    while (__atomic_test_and_set(&g_maps_lock, __ATOMIC_ACQUIRE)) { }
+}
+static inline void maps_unlock(void)
+{
+    __atomic_clear(&g_maps_lock, __ATOMIC_RELEASE);
+}
+
+void ilx_maps_fork_child(void)
+{
+    g_maps_lock = 0;
+}
+
+static void maps_compact_locked(void)
+{
+    int w = 0;
+    for (int i = 0; i < g_maps_n; i++) {
+        if (g_maps[i].hi > g_maps[i].lo) {
+            if (w != i) g_maps[w] = g_maps[i];
+            w++;
+        }
+    }
+    g_maps_n = w;
+}
 
 static int same_map(const ilx_map *a, const ilx_map *b)
 {
@@ -790,13 +1254,16 @@ static int same_map(const ilx_map *a, const ilx_map *b)
    during an instruction fetch usually means the page is not executable.) */
 int ilx_maps_lookup(uint64_t addr, int *prot, uint64_t *off, const char **path)
 {
+    maps_lock();
     for (int i = 0; i < g_maps_n; i++)
         if (addr >= g_maps[i].lo && addr < g_maps[i].hi) {
             if (prot) *prot = g_maps[i].prot;
             if (off) *off = g_maps[i].off + (addr - g_maps[i].lo);
             if (path) *path = g_maps[i].path;
+            maps_unlock();
             return 1;
         }
+    maps_unlock();
     return 0;
 }
 
@@ -806,30 +1273,36 @@ void ilx_maps_add(uint64_t lo, uint64_t hi, int prot, uint64_t off, const char *
     m.lo = lo; m.hi = hi; m.prot = prot; m.off = off;
     snprintf(m.path, sizeof m.path, "%s", path ? path : "");
 
+    maps_lock();
     /* A growth of the same mapping (the heap, a library mapped in two steps)
        extends the entry that is already there rather than adding a duplicate. */
     for (int i = 0; i < g_maps_n; i++) {
         ilx_map *e = &g_maps[i];
-        if (e->hi == m.lo && same_map(e, &m)) { e->hi = m.hi; return; }
+        if (e->hi <= e->lo) continue;
+        if (e->hi == m.lo && same_map(e, &m)) { e->hi = m.hi; maps_unlock(); return; }
         if (e->lo == m.hi && e->prot == m.prot && e->path[0] == m.path[0] &&
             strcmp(e->path, m.path) == 0 && e->off == m.off + (m.hi - m.lo)) {
             e->lo = m.lo; e->off = m.off;
+            maps_unlock();
             return;
         }
         if (e->prot == m.prot && e->off == m.off && strcmp(e->path, m.path) == 0 &&
             m.lo <= e->hi && m.hi >= e->lo) {           /* overlap: merge */
             if (m.lo < e->lo) e->lo = m.lo;
             if (m.hi > e->hi) e->hi = m.hi;
+            maps_unlock();
             return;
         }
     }
-    if (g_maps_n >= ILX_MAPS_MAX) return;
-    g_maps[g_maps_n++] = m;
+    if (g_maps_n >= ILX_MAPS_MAX) maps_compact_locked();
+    if (g_maps_n < ILX_MAPS_MAX) g_maps[g_maps_n++] = m;
+    maps_unlock();
 }
 
 void ilx_maps_remove(uint64_t lo, uint64_t hi)
 {
     if (hi <= lo) return;
+    maps_lock();
     for (int i = 0; i < g_maps_n; i++) {
         ilx_map *e = &g_maps[i];
         if (e->hi <= lo || e->lo >= hi) continue;
@@ -840,6 +1313,7 @@ void ilx_maps_remove(uint64_t lo, uint64_t hi)
         if (lo <= e->lo) { e->lo = hi; continue; }      /* front cut off */
         if (hi >= e->hi) { e->hi = lo; continue; }      /* tail cut off */
         /* a hole in the middle: keep the tail as a new entry */
+        if (g_maps_n >= ILX_MAPS_MAX) maps_compact_locked();
         if (g_maps_n < ILX_MAPS_MAX) {
             ilx_map t = *e;
             t.lo = hi;
@@ -848,16 +1322,19 @@ void ilx_maps_remove(uint64_t lo, uint64_t hi)
         }
         e->hi = lo;
     }
+    maps_unlock();
 }
 
 void ilx_maps_protect(uint64_t lo, uint64_t hi, int prot)
 {
     if (hi <= lo) return;
+    maps_lock();
     for (int i = 0; i < g_maps_n; i++) {
         ilx_map *e = &g_maps[i];
         if (e->hi <= lo || e->lo >= hi || e->prot == prot) continue;
         if (lo <= e->lo && hi >= e->hi) { e->prot = prot; continue; }
         if (lo <= e->lo) {                              /* head keeps the old */
+            if (g_maps_n >= ILX_MAPS_MAX) maps_compact_locked();
             if (g_maps_n < ILX_MAPS_MAX) {
                 ilx_map t = *e;
                 t.lo = hi; t.off = e->off + (hi - e->lo);
@@ -867,6 +1344,7 @@ void ilx_maps_protect(uint64_t lo, uint64_t hi, int prot)
             continue;
         }
         if (hi >= e->hi) {                              /* tail changes */
+            if (g_maps_n >= ILX_MAPS_MAX) maps_compact_locked();
             if (g_maps_n < ILX_MAPS_MAX) {
                 ilx_map t = *e;
                 t.hi = lo;
@@ -875,6 +1353,7 @@ void ilx_maps_protect(uint64_t lo, uint64_t hi, int prot)
             e->lo = lo; e->off += lo - e->lo; e->prot = prot;
             continue;
         }
+        if (g_maps_n + 1 >= ILX_MAPS_MAX) maps_compact_locked();
         if (g_maps_n + 1 < ILX_MAPS_MAX) {              /* middle */
             ilx_map t = *e, m = *e;
             t.hi = lo;
@@ -884,10 +1363,13 @@ void ilx_maps_protect(uint64_t lo, uint64_t hi, int prot)
             g_maps[g_maps_n++] = m;
         }
     }
+    maps_unlock();
 }
 
 static void gen_self_maps(buf *b)
 {
+    maps_lock();
+    maps_compact_locked();
     /* Linux prints them in address order, and so does everything that parses
        this file. */
     for (int i = 0; i < g_maps_n; i++) {
@@ -905,6 +1387,7 @@ static void gen_self_maps(buf *b)
         if (e->path[0]) bprintf(b, "        %s", e->path);
         bprintf(b, "\n");
     }
+    maps_unlock();
 }
 
 static void gen_self_limits(buf *b)
@@ -1004,23 +1487,24 @@ static long materialize(const char *content, size_t len, int mode)
 
 typedef struct { const char *name; int is_dir; const char *link; } ent;
 
-static void dir_slot_remember(int fd, const char *path);
+static void dir_slot_remember(int fd, const char *path, const char *gpath);
 
 /* A directory is materialized the same way a file is: build it, hand over the
    descriptor, then unlink the tree.  An open descriptor keeps listing entries
    that no longer have names, so the guest sees a live directory and the
    filesystem sees nothing. */
-static long materialize_dir(const ent *ents, int n)
+static long materialize_dir(const ent *ents, int n, const char *gpath)
 {
     tmpdir_init();
     char name[700], p[1024];
     snprintf(name, sizeof name, "%sd-XXXXXX", g_tmpdir);
     if (!mkdtemp(name)) return -(long)errno;
+    chmod(name, 0755);
     for (int i = 0; i < n; i++) {
         if (!ents[i].name || !ents[i].name[0]) continue;
         snprintf(p, sizeof p, "%s/%s", name, ents[i].name);
         if (ents[i].link) symlink(ents[i].link, p);
-        else if (ents[i].is_dir) mkdir(p, 0700);
+        else if (ents[i].is_dir) mkdir(p, 0755);
         else { int fd = open(p, O_CREAT | O_WRONLY | O_TRUNC, 0444); if (fd >= 0) close(fd); }
     }
     int fd = open(name, O_RDONLY | O_DIRECTORY);
@@ -1030,19 +1514,35 @@ static long materialize_dir(const ent *ents, int n)
        is why `ls /proc/self/fd` first came back with nothing at all.  So the
        tree stays on disk and is removed when the guest closes the descriptor
        (see ilx_proc_closed). */
-    dir_slot_remember(fd, name);
+    dir_slot_remember(fd, name, gpath);
     return fd;
 }
 
 /* Which temporary directory belongs to which descriptor, so it can be cleaned
-   up on close. */
-#define DIR_SLOTS 32
-static struct { int fd; char path[700]; } dir_slots[DIR_SLOTS];
+   up on close (and resolved by *at syscalls like openat(dirfd, "possible")). */
+#define DIR_SLOTS 64
+static struct { int fd; char path[700]; char gpath[512]; } dir_slots[DIR_SLOTS];
 
-static void dir_slot_remember(int fd, const char *path)
+static void dir_slot_remember(int fd, const char *path, const char *gpath)
 {
-    for (int i = 0; i < DIR_SLOTS; i++)
-        if (dir_slots[i].fd <= 0) { dir_slots[i].fd = fd + 1; snprintf(dir_slots[i].path, sizeof dir_slots[i].path, "%s", path); return; }
+    for (int i = 0; i < DIR_SLOTS; i++) {
+        if (dir_slots[i].fd <= 0) {
+            dir_slots[i].fd = fd + 1;
+            snprintf(dir_slots[i].path, sizeof dir_slots[i].path, "%s", path);
+            snprintf(dir_slots[i].gpath, sizeof dir_slots[i].gpath, "%s", gpath ? gpath : "");
+            return;
+        }
+    }
+}
+
+const char *ilx_proc_dir_path(int fd)
+{
+    if (fd < 0) return NULL;
+    for (int i = 0; i < DIR_SLOTS; i++) {
+        if (dir_slots[i].fd == fd + 1 && dir_slots[i].gpath[0])
+            return dir_slots[i].gpath;
+    }
+    return NULL;
 }
 
 void ilx_proc_closed(int fd)
@@ -1056,12 +1556,13 @@ void ilx_proc_closed(int fd)
             while ((e = readdir(d))) {
                 if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
                 snprintf(p, sizeof p, "%s/%s", dir_slots[i].path, e->d_name);
-                unlink(p);
+                if (unlink(p) != 0) rmdir(p);
             }
             closedir(d);
         }
         rmdir(dir_slots[i].path);
         dir_slots[i].fd = 0;
+        dir_slots[i].gpath[0] = 0;
         return;
     }
 }
@@ -1125,6 +1626,8 @@ static const char *guest_exe(void)
     if (host && host[0] && !(host[0] == '/' && host[1] == 0)) {
         if (host[0] != '/' && realpath(host, abs)) host = abs;
         if (host[0] == '/') {
+            ilx_fs_guest_path(host, out, sizeof out);
+            if (out[0] == '/') return out;
             if (rl && strncmp(host, root, rl) == 0 && host[rl] == '/') {
                 snprintf(out, sizeof out, "%s", host + rl);
                 return out;
@@ -1141,6 +1644,25 @@ static const char *guest_exe(void)
     return "/";
 }
 
+static const char *guest_exe_for(long pid, int is_self, char *out, size_t outsz)
+{
+    if (is_self || pid == (long)getpid()) return guest_exe();
+    if (pid == 1) return "/sbin/init";
+    if (!proc_is_ours(pid)) return NULL;
+    buf cb = {0};
+    guest_cmdline(pid, &cb);
+    if (cb.p && cb.len > 0 && cb.p[0]) {
+        size_t n = strnlen(cb.p, cb.len);
+        if (n >= outsz) n = outsz - 1;
+        memcpy(out, cb.p, n);
+        out[n] = 0;
+        free(cb.p);
+        return out;
+    }
+    free(cb.p);
+    return NULL;
+}
+
 /* ------------------------------------------------------------- content -- */
 
 /* Fill b with the content of a synthetic file.  Returns 0, or -1 if this path
@@ -1152,6 +1674,7 @@ static int content_for(const char *path, buf *b)
     const char *r = pp.rest;
 
     if (!pp.is_self && !pp.pid) {                      /* /proc/<global> */
+        if (!strcmp(r, "cmdline"))    { bprintf(b, "console=tty0 root=/dev/disk0s2 rw ilinux=ios-arm64\n"); return 0; }
         if (!strcmp(r, "version"))    { gen_version(b); return 0; }
         if (!strcmp(r, "uptime"))     { gen_uptime(b); return 0; }
         if (!strcmp(r, "loadavg"))    { gen_loadavg(b); return 0; }
@@ -1218,8 +1741,14 @@ static int content_for(const char *path, buf *b)
     if (!strcmp(r, "sched"))   { bprintf(b, "%s (%ld, #threads: 1)\n", "ilinux", pp.pid); return 0; }
     if (!strcmp(r, "schedstat")) { bprintf(b, "0 0 0\n"); return 0; }
     if (!strcmp(r, "wchan"))   { bprintf(b, "0\n"); return 0; }
-    if (!strcmp(r, "oom_score")) { bprintf(b, "0\n"); return 0; }
-    if (!strcmp(r, "oom_adj")) { bprintf(b, "0\n"); return 0; }
+    if (!strcmp(r, "oom_score"))     { bprintf(b, "%d\n", oom_compute_score(pp.pid)); return 0; }
+    if (!strcmp(r, "oom_score_adj")) { bprintf(b, "%d\n", oom_read_adj(pp.pid)); return 0; }
+    if (!strcmp(r, "oom_adj")) {
+        int a = oom_read_adj(pp.pid);
+        int leg = (a <= -1000) ? -17 : (a * 17) / 1000;
+        bprintf(b, "%d\n", leg);
+        return 0;
+    }
     if (!strcmp(r, "loginuid")){ bprintf(b, "4294967295\n"); return 0; }
     if (!strcmp(r, "personality")) { bprintf(b, "00000000\n"); return 0; }
     return -1;
@@ -1234,15 +1763,13 @@ static const char *link_for(const char *path, char *tmp, size_t tmpsz)
     if (!parse(path, &pp)) return NULL;
     const char *r = pp.rest;
 
-    if (!strcmp(r, "exe") && (pp.is_self || pp.pid)) return guest_exe();
+    if (!strcmp(r, "exe") && (pp.is_self || pp.pid))
+        return guest_exe_for(pp.pid, pp.is_self, tmp, tmpsz);
     if (!strcmp(r, "cwd") && (pp.is_self || pp.pid)) {
         if (getcwd(tmp, tmpsz)) {
-            const char *root = ilx_fs_root();
-            size_t rl = root ? strlen(root) : 0;
-            if (rl && strncmp(tmp, root, rl) == 0) {
-                char *g = tmp + rl;
-                memmove(tmp, g[0] ? g : "/", strlen(g[0] ? g : "/") + 1);
-            }
+            char gbuf[2048];
+            ilx_fs_guest_path(tmp, gbuf, sizeof gbuf);
+            snprintf(tmp, tmpsz, "%s", gbuf);
             return tmp;
         }
         return "/";
@@ -1288,14 +1815,17 @@ static void dir_entries(const char *path, ent *ents, int *n, int max)
     if (pp.is_self || pp.pid) {                    /* /proc/<pid> */
         const char *sub = strchr(r, '/');
         if (!r[0]) {
+            static char exe_link[2048];
+            const char *exel = guest_exe_for(pp.pid, pp.is_self, exe_link, sizeof exe_link);
             ADD("attr", 1, NULL); ADD("cwd", 0, guest_cwd()); ADD("environ", 0, NULL);
             ADD("auxv", 0, NULL);
-            ADD("exe", 0, guest_exe()); ADD("fd", 1, NULL); ADD("fdinfo", 1, NULL);
+            ADD("exe", 0, exel ? exel : "/sbin/init"); ADD("fd", 1, NULL); ADD("fdinfo", 1, NULL);
             ADD("limits", 0, NULL); ADD("maps", 0, NULL); ADD("mounts", 0, NULL);
             ADD("mountinfo", 0, NULL); ADD("root", 0, "/"); ADD("stat", 0, NULL);
             ADD("statm", 0, NULL); ADD("status", 0, NULL); ADD("cmdline", 0, NULL);
             ADD("comm", 0, NULL); ADD("cgroup", 0, NULL); ADD("io", 0, NULL);
             ADD("task", 1, NULL); ADD("sched", 0, NULL);
+            ADD("oom_score", 0, NULL); ADD("oom_score_adj", 0, NULL); ADD("oom_adj", 0, NULL);
         } else if (!strcmp(r, "fd") || !strncmp(r, "fd/", 3)) {
             for (int fd = 0; fd < 256; fd++) {
                 if (fcntl(fd, F_GETFD) < 0) continue;
@@ -1308,45 +1838,330 @@ static void dir_entries(const char *path, ent *ents, int *n, int max)
             ADD(strdup(nm), 1, NULL);
         } else if (!strcmp(r, "attr")) {
             ADD("current", 0, NULL);
+        } else if (!strcmp(r, "fdinfo")) {
+            for (int fd = 0; fd < 256; fd++) {
+                if (fcntl(fd, F_GETFD) < 0) continue;
+                char nm[16]; snprintf(nm, sizeof nm, "%d", fd);
+                ADD(strdup(nm), 0, NULL);
+            }
         }
         (void)sub;
-    } else {                                       /* /proc itself */
+    } else if (!r[0]) {                            /* /proc itself */
         ADD("self", 0, "/proc/self");
         ADD("thread-self", 0, "/proc/self");
         ADD("net", 1, NULL);
         ADD("sys", 1, NULL);
+        ADD("cmdline", 0, NULL);
         ADD("version", 0, NULL); ADD("uptime", 0, NULL); ADD("loadavg", 0, NULL);
         ADD("meminfo", 0, NULL); ADD("cpuinfo", 0, NULL);
         ADD("filesystems", 0, NULL); ADD("mounts", 0, NULL); ADD("stat", 0, NULL);
         ADD("devices", 0, NULL); ADD("swaps", 0, NULL);
         ADD("vmstat", 0, NULL); ADD("diskstats", 0, NULL);
-        if (!strcmp(r, "net")) {
-            ADD("dev", 0, NULL); ADD("route", 0, NULL); ADD("unix", 0, NULL); ADD("tcp", 0, NULL);
-        } else if (!strcmp(r, "sys")) {
-            ADD("kernel", 1, NULL);
-        } else if (!strcmp(r, "sys/kernel")) {
-            ADD("pid_max", 0, NULL); ADD("ostype", 0, NULL); ADD("osrelease", 0, NULL);
-            ADD("version", 0, NULL); ADD("hostname", 0, NULL); ADD("threads-max", 0, NULL);
-            ADD("cap_last_cap", 0, NULL);
+        plist_ent pl[512];
+        int np = proc_list(pl, 512);
+        for (int i = 0; i < np && c < max; i++) {
+            char nm[16]; snprintf(nm, sizeof nm, "%ld", pl[i].pid);
+            ADD(strdup(nm), 1, NULL);
         }
-        if (!r[0]) {                                /* plus every guest process */
-            plist_ent pl[512];
-            int np = proc_list(pl, 512);
-            for (int i = 0; i < np && c < max; i++) {
-                char nm[16]; snprintf(nm, sizeof nm, "%ld", pl[i].pid);
-                ADD(strdup(nm), 1, NULL);
-            }
-        }
+    } else if (!strcmp(r, "net")) {
+        ADD("dev", 0, NULL); ADD("route", 0, NULL); ADD("unix", 0, NULL); ADD("tcp", 0, NULL);
+    } else if (!strcmp(r, "sys")) {
+        ADD("kernel", 1, NULL);
+    } else if (!strcmp(r, "sys/kernel")) {
+        ADD("pid_max", 0, NULL); ADD("ostype", 0, NULL); ADD("osrelease", 0, NULL);
+        ADD("version", 0, NULL); ADD("hostname", 0, NULL); ADD("threads-max", 0, NULL);
+        ADD("cap_last_cap", 0, NULL);
     }
 #undef ADD
     *n = c;
 }
 
+/* ---------------------------------------------------------- /sys (sysfs) -- */
+
+static void sys_trim_path(const char *path, char *out, size_t cap)
+{
+    size_t len = strlen(path);
+    while (len > 1 && path[len - 1] == '/') len--;
+    if (len >= cap) len = cap - 1;
+    memcpy(out, path, len);
+    out[len] = 0;
+}
+
+static int sys_match(const char *path)
+{
+    return path && strncmp(path, "/sys", 4) == 0 && (path[4] == 0 || path[4] == '/');
+}
+
+static void sys_cpu_range(char *out, size_t cap, int lo, int hi)
+{
+    if (hi <= lo) snprintf(out, cap, "%d", lo);
+    else          snprintf(out, cap, "%d-%d", lo, hi);
+}
+
+/* Format Linux sysfs hex cpumask (comma-separated 32-bit hex groups) for bits [lo..hi]. */
+static void sys_cpu_mask(buf *b, int lo, int hi, int ncpu)
+{
+    int words = (ncpu + 31) / 32;
+    if (words < 1) words = 1;
+    if (words > 4) words = 4;
+    uint32_t w[4] = { 0, 0, 0, 0 };
+    for (int i = lo; i <= hi && i < words * 32; i++) {
+        if (i >= 0) w[i / 32] |= (1u << (i % 32));
+    }
+    int top_hex_digits = ((ncpu - 1) % 32) / 4 + 1;
+    for (int i = words - 1; i >= 0; i--) {
+        if (i < words - 1) bprintf(b, ",%08x", w[i]);
+        else               bprintf(b, "%0*x", top_hex_digits, w[i]);
+    }
+    bprintf(b, "\n");
+}
+
+static void sys_cpu_clusters(int *ncpu_out, int *ne_out, int *np_out)
+{
+    int ncpu = ilx_cpu_count();
+    if (ncpu < 1) ncpu = 1;
+    int ne = sysctl_int("hw.perflevel1.logicalcpu", 0);
+    int np = sysctl_int("hw.perflevel0.logicalcpu", 0);
+    if (ne <= 0 || np <= 0 || ne + np != ncpu) { ne = 0; np = ncpu; }
+    if (ncpu_out) *ncpu_out = ncpu;
+    if (ne_out)   *ne_out = ne;
+    if (np_out)   *np_out = np;
+}
+
+/* Return 0 if `path` is a synthetic /sys file and populate `b`, else -1. */
+static int sys_content_for(const char *raw_path, buf *b)
+{
+    char path[512];
+    sys_trim_path(raw_path, path, sizeof path);
+    if (strncmp(path, "/sys/", 5) != 0) return -1;
+    const char *r = path + 5;
+
+    int ncpu = 1, ne = 0, np = 1;
+    sys_cpu_clusters(&ncpu, &ne, &np);
+    char all_rng[32];
+    sys_cpu_range(all_rng, sizeof all_rng, 0, ncpu - 1);
+
+    /* /sys/devices/system/node/... */
+    if (!strcmp(r, "devices/system/node/possible") || !strcmp(r, "devices/system/node/online")) {
+        bprintf(b, "0\n"); return 0;
+    }
+    if (!strcmp(r, "devices/system/node/node0/cpulist")) {
+        bprintf(b, "%s\n", all_rng); return 0;
+    }
+    if (!strcmp(r, "devices/system/node/node0/cpumap")) {
+        sys_cpu_mask(b, 0, ncpu - 1, ncpu); return 0;
+    }
+
+    /* /sys/devices/system/cpu/... */
+    if (strncmp(r, "devices/system/cpu/", 19) != 0) return -1;
+    const char *cr = r + 19;
+
+    if (!strcmp(cr, "possible") || !strcmp(cr, "present") || !strcmp(cr, "online")) {
+        bprintf(b, "%s\n", all_rng); return 0;
+    }
+    if (!strcmp(cr, "offline") || !strcmp(cr, "isolated") || !strcmp(cr, "nohz_full")) {
+        bprintf(b, "\n"); return 0;
+    }
+    if (!strcmp(cr, "kernel_max")) { bprintf(b, "255\n"); return 0; }
+    if (!strcmp(cr, "smt/active")) { bprintf(b, "0\n"); return 0; }
+    if (!strcmp(cr, "smt/control")) { bprintf(b, "notsupported\n"); return 0; }
+
+    /* /sys/devices/system/cpu/cpu<N>/... */
+    if (strncmp(cr, "cpu", 3) == 0 && cr[3] >= '0' && cr[3] <= '9') {
+        char *end = NULL;
+        long id = strtol(cr + 3, &end, 10);
+        if (!end || *end != '/' || id < 0 || id >= ncpu) return -1;
+        const char *sub = end + 1;
+        int is_e = (ne > 0 && id < ne);
+        int cl_id = (ne > 0 && !is_e) ? 1 : 0;
+        char cl_rng[32];
+        int cl_lo = 0, cl_hi = ncpu - 1;
+        if (ne > 0) {
+            if (is_e) { cl_lo = 0; cl_hi = ne - 1; }
+            else      { cl_lo = ne; cl_hi = ncpu - 1; }
+        }
+        sys_cpu_range(cl_rng, sizeof cl_rng, cl_lo, cl_hi);
+
+        if (!strcmp(sub, "online")) { bprintf(b, "1\n"); return 0; }
+        if (!strcmp(sub, "topology/physical_package_id")) { bprintf(b, "0\n"); return 0; }
+        if (!strcmp(sub, "topology/cluster_id"))          { bprintf(b, "%d\n", cl_id); return 0; }
+        if (!strcmp(sub, "topology/core_id"))             { bprintf(b, "%ld\n", id); return 0; }
+        if (!strcmp(sub, "topology/book_id") || !strcmp(sub, "topology/drawer_id")) {
+            bprintf(b, "-1\n"); return 0;
+        }
+        if (!strcmp(sub, "topology/thread_siblings_list") || !strcmp(sub, "topology/core_cpus_list")) {
+            bprintf(b, "%ld\n", id); return 0;
+        }
+        if (!strcmp(sub, "topology/thread_siblings") || !strcmp(sub, "topology/core_cpus")) {
+            sys_cpu_mask(b, (int)id, (int)id, ncpu); return 0;
+        }
+        if (!strcmp(sub, "topology/core_siblings_list") || !strcmp(sub, "topology/package_cpus_list")) {
+            bprintf(b, "%s\n", all_rng); return 0;
+        }
+        if (!strcmp(sub, "topology/core_siblings") || !strcmp(sub, "topology/package_cpus")) {
+            sys_cpu_mask(b, 0, ncpu - 1, ncpu); return 0;
+        }
+        if (!strcmp(sub, "topology/cluster_cpus_list")) {
+            bprintf(b, "%s\n", cl_rng); return 0;
+        }
+        if (!strcmp(sub, "topology/cluster_cpus")) {
+            sys_cpu_mask(b, cl_lo, cl_hi, ncpu); return 0;
+        }
+#ifdef __aarch64__
+        if (!strcmp(sub, "regs/identification/midr_el1")) {
+            uint32_t e_part = 0x028, p_part = 0x029;
+            apple_arm64_cpu_ids(&e_part, &p_part, NULL, 0);
+            uint32_t part = is_e ? e_part : p_part;
+            /* Implementer 0x61 (Apple), Variant 0x0, Arch 0xf, Part, Rev 0 */
+            uint64_t midr = (0x61ULL << 24) | (0xfULL << 16) | ((uint64_t)(part & 0xfff) << 4);
+            bprintf(b, "0x%016llx\n", (unsigned long long)midr);
+            return 0;
+        }
+        if (!strcmp(sub, "regs/identification/revidr_el1")) {
+            bprintf(b, "0x0000000000000000\n"); return 0;
+        }
+#endif
+        /* Cache hierarchy from Darwin sysctl (per perflevel when heterogeneous). */
+        if (strncmp(sub, "cache/index", 11) == 0 && sub[11] >= '0' && sub[11] <= '2' && sub[12] == '/') {
+            int idx = sub[11] - '0';
+            const char *cf = sub + 13;
+            uint64_t clsz = sysctl_u64("hw.cachelinesize", 128);
+            uint64_t l1d = is_e ? sysctl_u64("hw.perflevel1.l1dcachesize", 0)
+                                : sysctl_u64("hw.perflevel0.l1dcachesize", 0);
+            uint64_t l1i = is_e ? sysctl_u64("hw.perflevel1.l1icachesize", 0)
+                                : sysctl_u64("hw.perflevel0.l1icachesize", 0);
+            uint64_t l2  = is_e ? sysctl_u64("hw.perflevel1.l2cachesize", 0)
+                                : sysctl_u64("hw.perflevel0.l2cachesize", 0);
+            if (!l1d) l1d = sysctl_u64("hw.l1dcachesize", 65536);
+            if (!l1i) l1i = sysctl_u64("hw.l1icachesize", 131072);
+            if (!l2)  l2  = sysctl_u64("hw.l2cachesize", 4194304);
+
+            if (idx == 0) { /* L1 Data */
+                if (!strcmp(cf, "level")) { bprintf(b, "1\n"); return 0; }
+                if (!strcmp(cf, "type"))  { bprintf(b, "Data\n"); return 0; }
+                if (!strcmp(cf, "size"))  { bprintf(b, "%lluK\n", (unsigned long long)(l1d / 1024)); return 0; }
+                if (!strcmp(cf, "shared_cpu_list")) { bprintf(b, "%ld\n", id); return 0; }
+                if (!strcmp(cf, "shared_cpu_map"))  { sys_cpu_mask(b, (int)id, (int)id, ncpu); return 0; }
+                if (!strcmp(cf, "coherency_line_size")) { bprintf(b, "%llu\n", (unsigned long long)clsz); return 0; }
+                if (!strcmp(cf, "id")) { bprintf(b, "%ld\n", id); return 0; }
+            } else if (idx == 1) { /* L1 Instruction */
+                if (!strcmp(cf, "level")) { bprintf(b, "1\n"); return 0; }
+                if (!strcmp(cf, "type"))  { bprintf(b, "Instruction\n"); return 0; }
+                if (!strcmp(cf, "size"))  { bprintf(b, "%lluK\n", (unsigned long long)(l1i / 1024)); return 0; }
+                if (!strcmp(cf, "shared_cpu_list")) { bprintf(b, "%ld\n", id); return 0; }
+                if (!strcmp(cf, "shared_cpu_map"))  { sys_cpu_mask(b, (int)id, (int)id, ncpu); return 0; }
+                if (!strcmp(cf, "coherency_line_size")) { bprintf(b, "%llu\n", (unsigned long long)clsz); return 0; }
+                if (!strcmp(cf, "id")) { bprintf(b, "%ld\n", id); return 0; }
+            } else if (idx == 2) { /* L2 Unified (shared per cluster) */
+                if (!strcmp(cf, "level")) { bprintf(b, "2\n"); return 0; }
+                if (!strcmp(cf, "type"))  { bprintf(b, "Unified\n"); return 0; }
+                if (!strcmp(cf, "size"))  { bprintf(b, "%lluK\n", (unsigned long long)(l2 / 1024)); return 0; }
+                if (!strcmp(cf, "shared_cpu_list")) { bprintf(b, "%s\n", cl_rng); return 0; }
+                if (!strcmp(cf, "shared_cpu_map"))  { sys_cpu_mask(b, cl_lo, cl_hi, ncpu); return 0; }
+                if (!strcmp(cf, "coherency_line_size")) { bprintf(b, "%llu\n", (unsigned long long)clsz); return 0; }
+                if (!strcmp(cf, "id")) { bprintf(b, "%d\n", cl_id); return 0; }
+            }
+        }
+    }
+    return -1;
+}
+
+/* Return 1 if `raw_path` is a synthetic /sys directory and fill `ents`, else 0. */
+static int sys_dir_entries(const char *raw_path, ent *ents, int *n, int max)
+{
+    char path[512];
+    sys_trim_path(raw_path, path, sizeof path);
+    int c = 0;
+#define SADD(nm, dir, lnk) do { if (c < max) { ents[c].name = (nm); ents[c].is_dir = (dir); ents[c].link = (lnk); c++; } } while (0)
+
+    if (!strcmp(path, "/sys")) {
+        SADD("devices", 1, NULL); SADD("class", 1, NULL); SADD("bus", 1, NULL);
+        SADD("kernel", 1, NULL); SADD("fs", 1, NULL);
+        *n = c; return 1;
+    }
+    if (!strcmp(path, "/sys/devices")) { SADD("system", 1, NULL); *n = c; return 1; }
+    if (!strcmp(path, "/sys/devices/system")) { SADD("cpu", 1, NULL); SADD("node", 1, NULL); *n = c; return 1; }
+    if (!strcmp(path, "/sys/class") || !strcmp(path, "/sys/bus") ||
+        !strcmp(path, "/sys/kernel") || !strcmp(path, "/sys/fs")) {
+        *n = 0; return 1;
+    }
+    if (!strcmp(path, "/sys/devices/system/node")) {
+        SADD("possible", 0, NULL); SADD("online", 0, NULL); SADD("node0", 1, NULL);
+        *n = c; return 1;
+    }
+    if (!strcmp(path, "/sys/devices/system/node/node0")) {
+        SADD("cpulist", 0, NULL); SADD("cpumap", 0, NULL);
+        *n = c; return 1;
+    }
+    if (!strcmp(path, "/sys/devices/system/cpu")) {
+        int ncpu = ilx_cpu_count();
+        if (ncpu < 1) ncpu = 1;
+        SADD("possible", 0, NULL); SADD("present", 0, NULL); SADD("online", 0, NULL);
+        SADD("offline", 0, NULL); SADD("isolated", 0, NULL); SADD("nohz_full", 0, NULL);
+        SADD("kernel_max", 0, NULL); SADD("smt", 1, NULL);
+        static char cpu_names[128][16];
+        for (int i = 0; i < ncpu && i < 128; i++) {
+            snprintf(cpu_names[i], sizeof cpu_names[i], "cpu%d", i);
+            SADD(cpu_names[i], 1, NULL);
+        }
+        *n = c; return 1;
+    }
+    if (!strcmp(path, "/sys/devices/system/cpu/smt")) {
+        SADD("active", 0, NULL); SADD("control", 0, NULL);
+        *n = c; return 1;
+    }
+    if (strncmp(path, "/sys/devices/system/cpu/cpu", 27) == 0 && path[27] >= '0' && path[27] <= '9') {
+        int ncpu = ilx_cpu_count();
+        char *end = NULL;
+        long id = strtol(path + 27, &end, 10);
+        if (!end || id < 0 || id >= ncpu) return 0;
+        if (*end == 0) {
+            SADD("online", 0, NULL); SADD("topology", 1, NULL); SADD("cache", 1, NULL);
+#ifdef __aarch64__
+            SADD("regs", 1, NULL);
+#endif
+            *n = c; return 1;
+        }
+        if (*end != '/') return 0;
+        const char *sub = end + 1;
+        if (!strcmp(sub, "topology")) {
+            SADD("physical_package_id", 0, NULL); SADD("cluster_id", 0, NULL);
+            SADD("core_id", 0, NULL); SADD("book_id", 0, NULL); SADD("drawer_id", 0, NULL);
+            SADD("thread_siblings", 0, NULL); SADD("thread_siblings_list", 0, NULL);
+            SADD("core_cpus", 0, NULL); SADD("core_cpus_list", 0, NULL);
+            SADD("core_siblings", 0, NULL); SADD("core_siblings_list", 0, NULL);
+            SADD("cluster_cpus", 0, NULL); SADD("cluster_cpus_list", 0, NULL);
+            SADD("package_cpus", 0, NULL); SADD("package_cpus_list", 0, NULL);
+            *n = c; return 1;
+        }
+        if (!strcmp(sub, "cache")) {
+            SADD("index0", 1, NULL); SADD("index1", 1, NULL); SADD("index2", 1, NULL);
+            *n = c; return 1;
+        }
+        if (!strcmp(sub, "cache/index0") || !strcmp(sub, "cache/index1") || !strcmp(sub, "cache/index2")) {
+            SADD("level", 0, NULL); SADD("type", 0, NULL); SADD("size", 0, NULL);
+            SADD("shared_cpu_list", 0, NULL); SADD("shared_cpu_map", 0, NULL);
+            SADD("coherency_line_size", 0, NULL); SADD("id", 0, NULL);
+            *n = c; return 1;
+        }
+#ifdef __aarch64__
+        if (!strcmp(sub, "regs")) { SADD("identification", 1, NULL); *n = c; return 1; }
+        if (!strcmp(sub, "regs/identification")) {
+            SADD("midr_el1", 0, NULL); SADD("revidr_el1", 0, NULL);
+            *n = c; return 1;
+        }
+#endif
+    }
+#undef SADD
+    return 0;
+}
+
 /* ------------------------------------------------------------- the API -- */
 
-/* Does this path belong to the synthetic /proc at all? */
+/* Does this path belong to the synthetic /proc or /sys at all? */
 int ilx_proc_match(const char *path)
 {
+    if (sys_match(path)) return 1;
     proc_path pp;
     return parse(path, &pp);
 }
@@ -1354,8 +2169,39 @@ int ilx_proc_match(const char *path)
 long ilx_proc_open(const char *path, int lxflags, int mode)
 {
     (void)mode;
+    if (sys_match(path)) {
+        buf b = { 0 };
+        if (sys_content_for(path, &b) == 0) {
+            long fd = materialize(b.p ? b.p : "", b.len, 0444);
+            free(b.p);
+            return fd;
+        }
+        free(b.p);
+        ent ents[200];
+        int n = 0;
+        if (sys_dir_entries(path, ents, &n, 200)) {
+            char clean[512];
+            sys_trim_path(path, clean, sizeof clean);
+            return materialize_dir(ents, n, clean);
+        }
+        return -ILX_ENOENT;
+    }
+
     proc_path pp;
     if (!parse(path, &pp)) return -1;
+
+    /* /proc/<pid>/oom_score_adj & oom_adj writes persist to /tmp/.ilx-oom-*
+       so Firefox/sshd OOM preferences are honored by iLinux.app's OOM killer. */
+    if ((pp.is_self || pp.pid) && (lxflags & 3 /* O_WRONLY|O_RDWR */) != 0 &&
+        (!strcmp(pp.rest, "oom_score_adj") || !strcmp(pp.rest, "oom_adj"))) {
+        int legacy = !strcmp(pp.rest, "oom_adj");
+        char host[2048];
+        if (oom_backing_path(pp.pid, legacy, host, sizeof host) == 0) {
+            int fd = open(host, O_CREAT | O_TRUNC | O_RDWR, 0644);
+            return fd < 0 ? -(long)errno : fd;
+        }
+        return -ILX_EACCES;
+    }
 
     /* /proc/<pid>/fd/N is a descriptor, not a file: opening it duplicates. */
     if ((pp.is_self || pp.pid) && !strncmp(pp.rest, "fd/", 3) && pp.rest[3]) {
@@ -1384,7 +2230,9 @@ long ilx_proc_open(const char *path, int lxflags, int mode)
         ent ents[600];
         int n = 0;
         dir_entries(path, ents, &n, 600);
-        return materialize_dir(ents, n);
+        char clean[512];
+        sys_trim_path(path, clean, sizeof clean);
+        return materialize_dir(ents, n, clean);
     }
     return -2;                       /* exists in procfs, but we do not have it */
 }
@@ -1395,6 +2243,7 @@ long ilx_proc_open(const char *path, int lxflags, int mode)
    descriptor before stat. */
 int ilx_proc_is_link(const char *path)
 {
+    if (sys_match(path)) return 0;
     proc_path pp;
     if (!parse(path, &pp)) return 0;
     if (!pp.is_self && !pp.pid) return 0;
@@ -1407,6 +2256,7 @@ int ilx_proc_is_link(const char *path)
 /* 0 = handled (link target in out), -1 = not a symlink we know */
 int ilx_proc_readlink(const char *path, char *out, size_t n)
 {
+    if (sys_match(path)) return -1;
     char tmp[2048];
     const char *t = link_for(path, tmp, sizeof tmp);
     if (!t) return -1;
@@ -1419,6 +2269,15 @@ int ilx_proc_readlink(const char *path, char *out, size_t n)
    agree with what open() would say.) */
 int ilx_proc_exists(const char *path)
 {
+    if (sys_match(path)) {
+        buf b = { 0 };
+        int ok = sys_content_for(path, &b) == 0;
+        free(b.p);
+        if (ok) return 1;
+        ent ents[8];
+        int n = 0;
+        return sys_dir_entries(path, ents, &n, 8);
+    }
     proc_path pp;
     if (!parse(path, &pp)) return 0;
     if (!pp.rest[0]) return 1;
@@ -1434,5 +2293,100 @@ int ilx_proc_exists(const char *path)
         int n = 0;
         dir_entries(path, ents, &n, 8);
         return n > 0;
+    }
+}
+
+/* ----------------------------------------------------- /dev/kmsg + dmesg -- */
+/*
+ * Real Linux kernel OOM & boot messages live in the kernel ring buffer
+ * (/dev/kmsg and syslog(2)/klogctl(3), read by dmesg).  We back it with
+ * <rootfs>/tmp/.ilx-kmsg storing standard /dev/kmsg records:
+ *   <pri>,<seq>,<ts_us>,-;<message>\n
+ * so BOTH util-linux dmesg (/dev/kmsg) and BusyBox dmesg (syslog(3)) work
+ * natively without the host injecting fake terminal text or GUI popups.
+ */
+static void kmsg_format_for_syslog(buf *out)
+{
+    char host[2048];
+    if (ilx_fs_path("/tmp/.ilx-kmsg", host, sizeof host) != 0) return;
+    int fd = open(host, O_RDONLY);
+    if (fd < 0) return;
+    char raw[65536];
+    ssize_t n = read(fd, raw, sizeof raw - 1);
+    close(fd);
+    if (n <= 0) return;
+    raw[n] = 0;
+
+    char *p = raw;
+    while (*p) {
+        char *nl = strchr(p, '\n');
+        if (nl) *nl = 0;
+        /* Parse "<pri>,<seq>,<ts_us>,<flags>;<msg>" */
+        char *semi = strchr(p, ';');
+        if (semi) {
+            unsigned pri = 6;
+            unsigned long long seq = 0, ts_us = 0;
+            if (sscanf(p, "%u,%llu,%llu", &pri, &seq, &ts_us) >= 3) {
+                bprintf(out, "<%u>[%5llu.%06llu] %s\n",
+                        pri, ts_us / 1000000ULL, ts_us % 1000000ULL, semi + 1);
+            } else {
+                bprintf(out, "<6>%s\n", semi + 1);
+            }
+        } else if (*p) {
+            bprintf(out, "<6>%s\n", p);
+        }
+        if (!nl) break;
+        p = nl + 1;
+    }
+}
+
+long ilx_syslog(int type, char *ubuf, int len)
+{
+    /* Linux SYSLOG_ACTION_* constants */
+    switch (type) {
+    case 0: /* CLOSE */
+    case 1: /* OPEN */
+    case 6: /* CONSOLE_OFF */
+    case 7: /* CONSOLE_ON */
+    case 8: /* CONSOLE_LEVEL */
+        return 0;
+    case 5: { /* CLEAR */
+        char host[2048];
+        if (ilx_fs_path("/tmp/.ilx-kmsg", host, sizeof host) == 0) {
+            int fd = open(host, O_WRONLY | O_TRUNC);
+            if (fd >= 0) close(fd);
+        }
+        return 0;
+    }
+    case 9: /* SIZE_UNREAD */
+    case 10: { /* SIZE_BUFFER */
+        buf b = { 0 };
+        kmsg_format_for_syslog(&b);
+        long sz = (long)b.len;
+        free(b.p);
+        if (type == 10 && sz < 16384) sz = 16384;
+        return sz;
+    }
+    case 2: /* READ */
+    case 3: /* READ_ALL */
+    case 4: { /* READ_CLEAR */
+        if (!ubuf || len < 0) return -ILX_EINVAL;
+        buf b = { 0 };
+        kmsg_format_for_syslog(&b);
+        size_t copy = b.len;
+        if (copy > (size_t)len) copy = (size_t)len;
+        if (copy > 0 && b.p) memcpy(ubuf, b.p, copy);
+        free(b.p);
+        if (type == 4) {
+            char host[2048];
+            if (ilx_fs_path("/tmp/.ilx-kmsg", host, sizeof host) == 0) {
+                int fd = open(host, O_WRONLY | O_TRUNC);
+                if (fd >= 0) close(fd);
+            }
+        }
+        return (long)copy;
+    }
+    default:
+        return -ILX_EINVAL;
     }
 }

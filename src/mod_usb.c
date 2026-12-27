@@ -1,7 +1,7 @@
 /*
- * mod_usb.c - Pluggable USB-Serial module for ilinux (macOS).
+ * mod_usb.c - Pluggable USB-Serial & libusb module for ilinux (macOS).
  *
- * Cleanly toggled via Makefile ILX_MOD_USB=1/0.
+ * Cleanly excluded on iOS/iPhone builds via ILX_MOD_USB=0.
  *
  * Provides:
  *   1. Automatic Linux /dev/ttyUSB<N> -> /dev/cu.usbserial-* and
@@ -10,12 +10,16 @@
  *   2. Serial modem control line ioctls (TIOCMGET/TIOCMSET/TIOCMBIS/TIOCMBIC
  *      for ESP32/Arduino DTR/RTS auto-reset) and arbitrary high baud rates
  *      (TCGETS2/TCSETS2 -> Darwin IOSSIOSPEED for 460800/921600/1500000+ bps).
+ *   3. Hostcall ILX_HC_USB_INFO / ILX_HC_USB_LIST_TTY (plus runtime probe for
+ *      native libusb-1.0.dylib).
  */
 #ifdef ILX_MOD_USB
 
 #include "ilx.h"
+#include "hostcall.h"
 
 #include <dirent.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -23,18 +27,20 @@
 #include <sys/ioctl.h>
 #include <termios.h>
 
-#define LX_TIOCMGET    0x5415
-#define LX_TIOCMBIS    0x5416
-#define LX_TIOCMBIC    0x5417
-#define LX_TIOCMSET    0x5418
-#define LX_TCGETS2     0x802c542aUL
-#define LX_TCSETS2     0x402c542bUL
-#define LX_TCSETSW2    0x402c542cUL
-#define LX_TCSETSF2    0x402c542dUL
+/* Linux serial modem control & termios2 ioctl numbers */
+#define LX_TIOCMGET   0x5415
+#define LX_TIOCMBIS   0x5416
+#define LX_TIOCMBIC   0x5417
+#define LX_TIOCMSET   0x5418
+#define LX_TCGETS2    0x802c542aUL
+#define LX_TCSETS2    0x402c542bUL
+#define LX_TCSETSW2   0x402c542cUL
+#define LX_TCSETSF2   0x402c542dUL
 
 /* Darwin IOKit arbitrary serial baud rate ioctl: _IOW('T', 2, speed_t) */
 #define DW_IOSSIOSPEED 0x80045402UL
 
+/* Linux struct termios2 (44 bytes): same first 36 bytes as termios + ispeed + ospeed */
 typedef struct {
     uint32_t iflag, oflag, cflag, lflag;
     uint8_t  line;
@@ -66,6 +72,7 @@ static int scan_cu_devs(const char *prefix, char out[][128], int max)
     return n;
 }
 
+/* Called from fs.c for /dev/ttyUSB<N> and /dev/ttyACM<N>.  Returns 0 if mapped. */
 int ilx_usb_resolve_dev(const char *guest, char *out, size_t outsz)
 {
     const char *prefix = NULL;
@@ -88,6 +95,7 @@ int ilx_usb_resolve_dev(const char *guest, char *out, size_t outsz)
     return 0;
 }
 
+/* Called from tty.c for serial-specific ioctls (DTR/RTS & arbitrary baud). */
 long ilx_usb_tty_ioctl(int fd, uint64_t req, uint64_t arg)
 {
     switch (req) {
@@ -133,6 +141,61 @@ long ilx_usb_tty_ioctl(int fd, uint64_t req, uint64_t arg)
     default:
         return -38; /* ENOSYS */
     }
+}
+
+static int probe_libusb(void)
+{
+    static int probed = -1;
+    if (probed >= 0) return probed;
+    static const char *const paths[] = {
+        "/opt/homebrew/lib/libusb-1.0.dylib",
+        "/usr/local/lib/libusb-1.0.dylib",
+        "libusb-1.0.dylib",
+    };
+    probed = 0;
+    for (size_t i = 0; i < sizeof paths / sizeof paths[0]; i++) {
+        void *h = dlopen(paths[i], RTLD_LAZY);
+        if (h) { probed = 1; dlclose(h); break; }
+    }
+    return probed;
+}
+
+static int64_t mod_usb_dispatch(uint64_t op, uint64_t a0, uint64_t a1,
+                                uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5)
+{
+    (void)a2; (void)a3; (void)a4; (void)a5;
+    switch (op) {
+    case ILX_HC_USB_INFO:
+        return 1 /* serial supported */ | (probe_libusb() ? 2 : 0);
+
+    case ILX_HC_USB_LIST_TTY: {
+        char *buf = (char *)(uintptr_t)a0;
+        size_t cap = (size_t)a1;
+        if (!buf || !cap) return -ILX_EINVAL;
+        size_t off = 0;
+        buf[0] = 0;
+        char list[16][128];
+        int n = scan_cu_devs("cu.usbserial", list, 16);
+        for (int i = 0; i < n && off + 1 < cap; i++) {
+            int w = snprintf(buf + off, cap - off, "/dev/ttyUSB%d=%s\n", i, list[i]);
+            if (w > 0) off += (size_t)w < cap - off ? (size_t)w : cap - off - 1;
+        }
+        n = scan_cu_devs("cu.usbmodem", list, 16);
+        for (int i = 0; i < n && off + 1 < cap; i++) {
+            int w = snprintf(buf + off, cap - off, "/dev/ttyACM%d=%s\n", i, list[i]);
+            if (w > 0) off += (size_t)w < cap - off ? (size_t)w : cap - off - 1;
+        }
+        return (int64_t)off;
+    }
+
+    default:
+        return -ILX_ENOSYS;
+    }
+}
+
+void ilx_mod_usb_init(void)
+{
+    ilx_hostcall_register(ILX_HC_MOD_USB, "usb-serial-iokit", mod_usb_dispatch);
 }
 
 #endif /* ILX_MOD_USB */

@@ -1,0 +1,152 @@
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.mm b/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.mm
+index a00c09b..b03d297 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKBuffer.mm
+@@ -42,13 +42,22 @@ void MVKBuffer::propagateDebugName() {
+ #pragma mark Resource memory
+ 
+ VkResult MVKBuffer::getMemoryRequirements(VkMemoryRequirements* pMemoryRequirements) {
++	// Vulkan allows the last vertex's stride tail to extend past the end of a vertex buffer as
++	// long as each attribute's format size fits, whereas Metal validates and fetches a full
++	// stride from (offset .. offset + stride) and can trigger kIOGPUCommandBufferCallbackErrorPageFault
++	// on iOS 16 AGX when a small vertex buffer sits near a page boundary. Pad vertex buffer
++	// Metal backing allocations by 512 bytes while preserving logical _byteCount.
++	VkDeviceSize mtlLen = getByteCount();
++	if (mvkIsAnyFlagEnabled(_usage, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) {
++		mtlLen += 512;
++	}
+ 	if (getMetalFeatures().placementHeaps) {
+-		MTLSizeAndAlign sizeAndAlign = [getMTLDevice() heapBufferSizeAndAlignWithLength: getByteCount() 
++		MTLSizeAndAlign sizeAndAlign = [getMTLDevice() heapBufferSizeAndAlignWithLength: mtlLen 
+ 																				options: MTLResourceStorageModePrivate];
+ 		pMemoryRequirements->size = sizeAndAlign.size;
+ 		pMemoryRequirements->alignment = sizeAndAlign.align;
+ 	} else {
+-		pMemoryRequirements->size = getByteCount();
++		pMemoryRequirements->size = mtlLen;
+ 		pMemoryRequirements->alignment = _byteAlignment;
+ 	}
+ 	pMemoryRequirements->memoryTypeBits = getPhysicalDevice()->getAllMemoryTypes();
+@@ -154,7 +163,14 @@ id<MTLBuffer> MVKBuffer::getMTLBuffer() {
+ 		if (_deviceMemory->getMTLHeap()) {
+             lock_guard<mutex> lock(_lock);
+             if (_mtlBuffer) { return _mtlBuffer; }
+-			id<MTLBuffer> buf = [_deviceMemory->getMTLHeap() newBufferWithLength: getByteCount()
++			VkDeviceSize mtlLen = getByteCount();
++			if (mvkIsAnyFlagEnabled(_usage, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT)) {
++				mtlLen += 512;
++				if (_deviceMemory->getDeviceMemoryCommitment() > _deviceMemoryOffset) {
++					mtlLen = min<VkDeviceSize>(mtlLen, _deviceMemory->getDeviceMemoryCommitment() - _deviceMemoryOffset);
++				}
++			}
++			id<MTLBuffer> buf = [_deviceMemory->getMTLHeap() newBufferWithLength: mtlLen
+ 			                                                             options: _deviceMemory->getMTLResourceOptions()
+ 			                                                              offset: _deviceMemoryOffset];	// retained
+ 			_device->makeResident(buf);
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+index 359f8a2..2ded112 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKDevice.mm
+@@ -689,7 +689,7 @@ void MVKPhysicalDevice::getFeatures(VkPhysicalDeviceFeatures2* features) {
+ 			}
+ 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_FEATURES_EXT: {
+ 				auto* extDynState = (VkPhysicalDeviceExtendedDynamicStateFeaturesEXT*)next;
+-				extDynState->extendedDynamicState = true;
++				extDynState->extendedDynamicState = _metalFeatures.dynamicVertexStride;
+ 				break;
+ 			}
+ 			case VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTENDED_DYNAMIC_STATE_2_FEATURES_EXT: {
+@@ -2483,7 +2483,7 @@ void MVKPhysicalDevice::initMetalFeatures() {
+ 			break;
+ 		case kAppleVendorId:
+ 			// TODO: Other GPUs?
+-			if (!mvkOSVersionIsAtLeast(14.0, 17.0, 1.0)) {
++			if (!mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) || (getenv("ILX_MVK_SIM_IOS16") && getenv("ILX_MVK_SIM_IOS16")[0] == '1')) {
+ 				_metalFeatures.needsSampleDrefLodArrayWorkaround = true;
+ 			}
+ 			_metalFeatures.needsCubeGradWorkaround = true;
+@@ -2504,8 +2504,19 @@ void MVKPhysicalDevice::initMetalFeatures() {
+ 	_metalFeatures.multisampleArrayTextures = !MVK_TVOS || mvkOSVersionIsAtLeast(16.0);
+ 
+ 	// Dynamic vertex stride needs to have everything aligned - compiled with support for vertex stride calls, and supported by both runtime OS and GPU.
+-	_metalFeatures.dynamicVertexStride = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) && (supportsMTLGPUFamily(Apple4) || supportsMTLGPUFamily(Mac2));
+-	_metalFeatures.nativeTextureAtomics = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) && (supportsMTLGPUFamily(Metal3) || supportsMTLGPUFamily(Apple6) || supportsMTLGPUFamily(Mac2));
++	const char* ilxSimIOS16Env = getenv("ILX_MVK_SIM_IOS16");
++	bool ilxSimIOS16 = (ilxSimIOS16Env && ilxSimIOS16Env[0] == '1');
++	const char* ilxNoDvs = getenv("ILX_MVK_NO_DYN_VERTEX_STRIDE");
++	_metalFeatures.dynamicVertexStride = !ilxSimIOS16 && !(ilxNoDvs && ilxNoDvs[0] == '1') && mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) && (supportsMTLGPUFamily(Apple4) || supportsMTLGPUFamily(Mac2));
++	// On iOS < 17 / macOS < 14, VK_DYNAMIC_STATE_VERTEX_INPUT_BINDING_STRIDE (core in Vulkan 1.3
++	// via VK_EXT_extended_dynamic_state) is unavailable. Cap advertised physical device API version
++	// to Vulkan 1.2 so clients like Mesa Zink automatically select their static vertex stride path
++	// instead of failing vkCreateGraphicsPipelines with VK_ERROR_FEATURE_NOT_PRESENT.
++	if (!_metalFeatures.dynamicVertexStride &&
++	    MVK_VULKAN_API_VERSION_CONFORM(_properties.apiVersion) >= MVK_VULKAN_API_VERSION_CONFORM(VK_API_VERSION_1_3)) {
++		_properties.apiVersion = MVK_VULKAN_API_VERSION_HEADER(VK_API_VERSION_1_2);
++	}
++	_metalFeatures.nativeTextureAtomics = !ilxSimIOS16 && mvkOSVersionIsAtLeast(14.0, 17.0, 1.0) && (supportsMTLGPUFamily(Metal3) || supportsMTLGPUFamily(Apple6) || supportsMTLGPUFamily(Mac2));
+ 
+ 	_metalFeatures.renderLinearTextures = _gpuCapabilities.supportsRenderLinearTextures;
+ 	_metalFeatures.nativeTextureSwizzle = false;
+@@ -2614,7 +2625,7 @@ void MVKPhysicalDevice::initMetalFeatures() {
+ 		_metalFeatures.maxPerStageTextureCount = 128;
+ 
+ 		_metalFeatures.astcHDRTextures = !MVK_TVOS || mvkOSVersionIsAtLeast(16.0);
+-		_metalFeatures.residencySets = mvkOSVersionIsAtLeast(15.0, 18.0, 2.0);
++		_metalFeatures.residencySets = !ilxSimIOS16 && mvkOSVersionIsAtLeast(15.0, 18.0, 2.0);
+ 		_metalFeatures.simdPermute = true;
+ 	}
+ 
+@@ -2642,6 +2653,10 @@ void MVKPhysicalDevice::initMetalFeatures() {
+ #define setMSLVersion(maj, min)	\
+ 	_metalFeatures.mslVersion = SPIRV_CROSS_NAMESPACE::CompilerMSL::Options::make_msl_version(maj, min);
+ 
++	if (ilxSimIOS16) {
++		_metalFeatures.mslVersionEnum = MTLLanguageVersion3_0;
++		setMSLVersion(3, 0);
++	} else
+ #if MVK_XCODE_26
+ 	if ( mvkOSVersionIsAtLeast(26.0) ) {
+ 		_metalFeatures.mslVersionEnum = MTLLanguageVersion4_0;
+@@ -3313,6 +3328,9 @@ void MVKPhysicalDevice::initPipelineCacheUUID() {
+ 	// might affect the contents of the pipeline cache (mostly MSL content).
+ 	uint32_t mtlFeatures = 0;
+ 	mtlFeatures |= _isUsingMetalArgumentBuffers << 0;
++	// Bump pipeline cache UUID for iLinux SPIRV-Cross MSL patches (pack_components + spvSafeIndex)
++	// so upgrading from older iLinux builds automatically invalidates stale Mesa/Zink disk caches.
++	mtlFeatures |= (1u << 16);
+ 	*(uint32_t*)&_properties.pipelineCacheUUID[uuidComponentOffset] = NSSwapHostIntToBig(mtlFeatures);
+ 	uuidComponentOffset += sizeof(mtlFeatures);
+ }
+@@ -3602,6 +3620,10 @@ void MVKPhysicalDevice::initExtensions() {
+ 		pWritableExtns->vk_EXT_buffer_device_address.enabled = false;
+ 	}
+ 
++	if (!_metalFeatures.dynamicVertexStride) {
++		pWritableExtns->vk_EXT_extended_dynamic_state.enabled = false;
++	}
++
+ 	if (!_gpuCapabilities.isAppleGPU) {
+ 		pWritableExtns->vk_AMD_shader_image_load_store_lod.enabled = false;
+ 		pWritableExtns->vk_IMG_format_pvrtc.enabled = false;
+diff --git a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+index 47bbd4f..eae4162 100644
+--- a/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
++++ b/MoltenVK/MoltenVK/GPUObjects/MVKPipeline.mm
+@@ -2114,7 +2114,7 @@ void MVKGraphicsPipeline::initShaderConversionConfig(SPIRVToMSLConversionConfigu
+     shaderConfig.options.mslOptions.multiview = mvkIsMultiview(pRendInfo->viewMask);
+     shaderConfig.options.mslOptions.multiview_layered_rendering = getPhysicalDevice()->canUseInstancingForMultiview();
+     shaderConfig.options.mslOptions.view_index_from_device_index = mvkAreAllFlagsEnabled(_flags, VK_PIPELINE_CREATE_2_VIEW_INDEX_FROM_DEVICE_INDEX_BIT);
+-	shaderConfig.options.mslOptions.replace_recursive_inputs = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0);
++	shaderConfig.options.mslOptions.replace_recursive_inputs = !(getenv("ILX_MVK_SIM_IOS16") && getenv("ILX_MVK_SIM_IOS16")[0] == '1') && mvkOSVersionIsAtLeast(14.0, 17.0, 1.0);
+ #if MVK_MACOS
+     shaderConfig.options.mslOptions.emulate_subgroups = !mtlFeats.simdPermute;
+ #else
+@@ -2464,7 +2464,7 @@ MVKMTLFunction MVKComputePipeline::getMTLFunction(const VkComputePipelineCreateI
+ 
+ 	addCommonImplicitBuffersToShaderConfig(shaderConfig, _stageResources.implicitBuffers.ids);
+ 	shaderConfig.options.mslOptions.indirect_params_buffer_index = _stageResources.implicitBuffers.ids[MVKImplicitBuffer::DispatchBase];
+-	shaderConfig.options.mslOptions.replace_recursive_inputs = mvkOSVersionIsAtLeast(14.0, 17.0, 1.0);
++	shaderConfig.options.mslOptions.replace_recursive_inputs = !(getenv("ILX_MVK_SIM_IOS16") && getenv("ILX_MVK_SIM_IOS16")[0] == '1') && mvkOSVersionIsAtLeast(14.0, 17.0, 1.0);
+ 
+     MVKMTLFunction func = _module->getMTLFunction(&shaderConfig, pSS->pSpecializationInfo, this, pStageFB);
+ 	if ( !func.getMTLFunction() ) {

@@ -24,6 +24,7 @@
  * a Mach RPC, so it is safe to block there from inside the runtime).
  */
 #include "ilx.h"
+static int ilx_next_guest_tid(void);
 
 #include <pthread.h>
 #include <setjmp.h>
@@ -34,7 +35,7 @@
 #include <time.h>
 #include <sys/time.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include "ios_compat.h"
 
 #define ILX_MAX_THREADS ILX_THREAD_SLOTS
 
@@ -66,8 +67,12 @@ struct ilx_thread {
        clone wrapper depends on it: it keeps the start routine and its argument
        in r8/r9 across the syscall.  A new Darwin thread starts with its own
        registers, so they are carried across by hand. */
+#ifdef __aarch64__
+    uint64_t  regs[32];         /* x0..x30, cpsr */
+#else
     uint64_t  regs[16];         /* rbx rbp r12 r13 r14 r15 rdi rsi rdx rcx
                                    r8 r9 r10 r11 rflags */
+#endif
     /* Guest exit(2) sends the thread back to thread_main's own frame, so that
        it ends on the Darwin stack pthread_create gave it (see the stub below). */
     jmp_buf   exit_jmp;
@@ -75,6 +80,8 @@ struct ilx_thread {
     int       rt_slot;          /* g_rt_ranges slot for this thread's altstack */
     void     *rt_base;
     size_t    rt_len;
+    uint64_t  host_sp;          /* Darwin pthread stack pointer for hostcalls */
+    ilx_fault_tls fault;        /* per-thread fault / demand-W^X state */
 };
 
 static ilx_thread g_threads[ILX_MAX_THREADS];
@@ -89,7 +96,7 @@ static volatile int g_threads_hi = 1;
 
 static void stack_range_of(uint64_t near, uint64_t *lo, uint64_t *hi)
 {
-    mach_vm_address_t a = near & ~0xfffULL;
+    mach_vm_address_t a = near & ~ILX_PAGE_MASK;
     mach_vm_size_t size = 0;
     vm_region_basic_info_data_64_t info;
     mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
@@ -140,6 +147,7 @@ ilx_thread *ilx_thread_self_by_rsp(uint64_t rsp)
 
 ilx_thread *ilx_thread_current(uint64_t rsp) { return ilx_thread_self_by_rsp(rsp); }
 uint64_t ilx_thread_get_host_tcb(ilx_thread *t) { return (t && t->host_tcb) ? t->host_tcb : ilx_gs_host(); }
+uint64_t ilx_thread_get_host_sp(ilx_thread *t)  { return t ? t->host_sp : 0; }
 uint64_t ilx_thread_get_guest_tp(ilx_thread *t) { return t ? t->guest_tp : 0; }
 int      ilx_thread_get_tid(ilx_thread *t)      { return t ? t->tid : 0; }
 void     ilx_thread_set_in_trap(ilx_thread *t, int v)
@@ -157,27 +165,63 @@ struct ilx_altstack *ilx_thread_altstack(uint64_t rsp)
     return &t->alt;
 }
 
-/* fork keeps exactly one thread: the caller.  Its kernel id changes, and the
-   dead siblings' entries (and their stacks) must not be matched later. */
-void ilx_thread_fork_child(void)
+static void futex_fork_reset(void);
+
+/* fork keeps exactly one thread: the caller.  If a worker thread called fork(),
+   promote its guest_tp, stack bounds, host_tcb, and signal/altstack state into
+   g_threads[0] BEFORE clearing dead siblings -- otherwise returning from fork()
+   restores the parent's main-thread TPIDR_EL0 and musl's fork() infinite-loops
+   walking the circular pthread list. */
+void ilx_thread_fork_child(uint64_t caller_rsp)
 {
+    ilx_thread *me = caller_rsp ? ilx_thread_self_by_rsp(caller_rsp) : NULL;
+    if (!me) me = self_by_hosttid(host_thread_id());
+    ilx_thread saved;
+    int has_saved = 0;
+    if (me && me != &g_threads[0]) {
+        saved = *me;
+        has_saved = 1;
+    }
+
     int hi = g_threads_hi;
     if (hi > ILX_MAX_THREADS) hi = ILX_MAX_THREADS;
     for (int i = 1; i < hi; i++) g_threads[i].used = 0;
+
+    if (has_saved) {
+        g_threads[0] = saved;
+        g_threads[0].used = 1;
+        g_threads[0].is_main = 1;
+        g_threads[0].in_trap = 1;
+        if (g_threads[0].guest_tp) ilx_guest_tp = g_threads[0].guest_tp;
+    }
+    /* Refresh Darwin host TCB cache to the surviving thread's TCB. */
+    ilx_gs_cache_host();
+    g_threads[0].host_tcb = ilx_gs_host();
     g_threads[0].host_tid = host_thread_id();
+    g_threads[0].self = pthread_self();
     g_threads[0].tid = (int)ilx_raw0(ILX_CLASS_UNIX | 20 /* getpid */);
+    memset(&g_threads[0].fault, 0, sizeof g_threads[0].fault);
     g_active_threads = 1;
     g_threads_hi = 1;
+    pthread_mutex_init(&g_threads_lock, NULL);
+    futex_fork_reset();
 }
 
 /* The current thread's runtime state (see ilx.h).  thread_selfid is a plain
    syscall and needs no TLS, so these are safe from a signal handler. */
 static int g_in_trap_fb, g_deliver_fb;      /* unregistered-thread fallback */
+static ilx_fault_tls g_fault_fb;
 
 static inline ilx_thread *self_fast_no_rsp(void)
 {
     if (g_active_threads <= 1 && g_threads[0].used) return &g_threads[0];
     return self_by_hosttid(host_thread_id());
+}
+
+ilx_fault_tls *ilx_thread_fault_tls(uint64_t rsp)
+{
+    ilx_thread *t = ilx_thread_self_by_rsp(rsp);
+    return t ? &t->fault : &g_fault_fb;
 }
 
 void ilx_thread_enter_trap(void)
@@ -329,6 +373,9 @@ static void *thread_main(void *arg)
        thread's global fallback TCB with this worker thread's TCB. */
     t->host_tcb = ilx_gs_base_get();
     t->host_tid = host_thread_id();
+#ifdef __aarch64__
+    { uint64_t hsp = 0; __asm__ volatile("mov %0, sp" : "=r"(hsp)); t->host_sp = (hsp - 256) & ~15ULL; }
+#endif
 
     /* Our model keeps the Darwin mask empty and emulates the guest's mask in
        software (g_mask): every guest signal must reach ilx_sig_async so it can
@@ -382,7 +429,8 @@ long ilx_thread_spawn(uint64_t flags, uint64_t stack, uint64_t guest_tp,
     ilx_thread *t = &g_threads[slot];
     memset(t, 0, sizeof *t);
     t->used = 1;
-    t->tid = (int)getpid() + slot;          /* unique within this process */
+    (void)slot;
+    t->tid = ilx_next_guest_tid();          /* monotonic, never reused */
     /* 0x00080000 is CLONE_SETTLS.  0x00040000 -- which this tested for a long
        time -- is CLONE_SYSVSEM, so every guest thread silently inherited the
        *parent's* thread pointer and glibc's pthread_self() answered the same
@@ -396,7 +444,7 @@ long ilx_thread_spawn(uint64_t flags, uint64_t stack, uint64_t guest_tp,
     t->resume_rsp = stack;
     t->resume_rax = resume_rax;
     if (regs) memcpy(t->regs, regs, sizeof t->regs);
-    t->clear_child_tid = clear_tid;
+    t->clear_child_tid = (flags & 0x00200000 /* CLONE_CHILD_CLEARTID */) ? clear_tid : NULL;
     stack_range_of(stack, &t->stack_lo, &t->stack_hi);
     if (!t->stack_lo) { t->stack_lo = (stack & ~0xffffffULL); t->stack_hi = t->stack_lo + 0x1000000ULL; }
     trace_range("new", t->stack_lo, t->stack_hi);
@@ -462,7 +510,11 @@ void ilx_thread_finish(ilx_thread *t, long status)
 void ilx_thread_exit_stub(long status)
 {
     uint64_t rsp;
+#ifdef __aarch64__
+    __asm__ volatile ("mov %0, sp" : "=r"(rsp));
+#else
     __asm__ volatile ("movq %%rsp, %0" : "=r"(rsp));
+#endif
     ilx_thread *t = ilx_thread_self_by_rsp(rsp);
     ilx_gs_base_set(t ? t->host_tcb : ilx_gs_host());   /* libc is usable again */
     if (t) {
@@ -524,6 +576,37 @@ void ilx_thread_set_main_tp(uint64_t tp)
     if (tp) g_threads[0].guest_tp = tp;
 }
 
+void ilx_thread_set_tp(ilx_thread *t, uint64_t tp)
+{
+    if (t && tp) t->guest_tp = tp;
+}
+
+uint64_t ilx_thread_exit_stack(ilx_thread *t)
+{
+    if (t && t->rt_base && t->rt_len > 4096)
+        return ((uint64_t)(uintptr_t)t->rt_base + (uint64_t)t->rt_len - 256) & ~15ULL;
+    return 0;
+}
+
+/* Guest tids must look like Linux's: a per-process monotonic sequence that
+ * does not get reused just because an earlier thread exited. (Reusing a slot
+ * number made pthread_join'd threads collide: two threads in one process could
+ * report the same gettid().) */
+static int g_next_guest_tid;
+static int ilx_next_guest_tid(void) {
+    if (!g_next_guest_tid) g_next_guest_tid = (int)getpid() + 1;
+    for (;;) {
+        int cand = g_next_guest_tid++;
+        if (g_next_guest_tid <= 0 || (uint32_t)g_next_guest_tid >= 0x3fffffffu)
+            g_next_guest_tid = (int)getpid() + 1;
+        if (cand <= 0 || cand == (int)getpid()) continue;
+        int clash = 0;
+        for (int i = 0; i < ILX_MAX_THREADS; i++)
+            if (g_threads[i].used && g_threads[i].tid == cand) { clash = 1; break; }
+        if (!clash) return cand;
+    }
+}
+
 int ilx_thread_tid_of_self(void)
 {
     pthread_t me = pthread_self();
@@ -568,6 +651,12 @@ typedef struct waiter {
 
 static pthread_mutex_t g_futex_lock = PTHREAD_MUTEX_INITIALIZER;
 static waiter *g_futex_buckets[FUTEX_BUCKETS];
+
+static void futex_fork_reset(void)
+{
+    pthread_mutex_init(&g_futex_lock, NULL);
+    memset(g_futex_buckets, 0, sizeof g_futex_buckets);
+}
 
 static unsigned bucket_of(const uint32_t *addr)
 {
@@ -646,9 +735,16 @@ long ilx_futex_wake(uint32_t *addr, int n, uint32_t bitset)
     if (n == 0) return 0;              /* Linux: val 0 means "wake nobody" */
     int woke = 0;
     pthread_mutex_lock(&g_futex_lock);
-    for (waiter *w = g_futex_buckets[bucket_of(addr)]; w && (n < 0 || woke < n); w = w->next) {
-        if (w->addr != addr || !(w->bitset & bitset)) continue;
+    waiter **pp = &g_futex_buckets[bucket_of(addr)];
+    while (*pp && (n < 0 || woke < n)) {
+        waiter *w = *pp;
+        if (w->woken || w->addr != addr || !(w->bitset & bitset)) {
+            pp = &w->next;
+            continue;
+        }
         w->woken = 1;
+        *pp = w->next;
+        w->next = NULL;
         pthread_cond_signal(&w->cv);
         woke++;
     }
@@ -671,18 +767,19 @@ long ilx_futex_requeue(uint32_t *addr, int nwake, uint32_t *addr2, int nreq,
     pthread_mutex_lock(&g_futex_lock);
     if (cmp && *addr != cmpval) {
         pthread_mutex_unlock(&g_futex_lock);
-        return -11 /* EAGAIN: the value moved */;
+        return -35 /* EAGAIN (Darwin): the value moved */;
     }
     unsigned b = bucket_of(addr), b2 = bucket_of(addr2);
     int woke = 0, moved = 0;
     waiter **pp = &g_futex_buckets[b];
     while (*pp) {
         waiter *w = *pp;
-        if (w->addr != addr) { pp = &w->next; continue; }
+        if (w->woken || w->addr != addr) { pp = &w->next; continue; }
         if (nwake < 0 || woke < nwake) {
             w->woken = 1;
             pthread_cond_signal(&w->cv);
             *pp = w->next;
+            w->next = NULL;
             woke++;
             continue;
         }
@@ -699,6 +796,64 @@ long ilx_futex_requeue(uint32_t *addr, int nwake, uint32_t *addr2, int nreq,
     }
     pthread_mutex_unlock(&g_futex_lock);
     return woke + moved;
+}
+
+long ilx_futex_wake_op(uint32_t *addr, int nwake, uint32_t *addr2, int nwake2, uint32_t val3)
+{
+    if (!addr || !addr2) return -ILX_EFAULT;
+    int op    = (int)((val3 >> 28) & 0xf);
+    int cmp   = (int)((val3 >> 24) & 0xf);
+    int oparg = (int)((int32_t)(val3 << 8) >> 20);   /* sign-extended 12-bit */
+    int cmparg = (int)((int32_t)(val3 << 20) >> 20); /* sign-extended 12-bit */
+    if (op & 8) { op &= 7; oparg = 1 << (oparg & 31); }
+
+    pthread_mutex_lock(&g_futex_lock);
+    uint32_t oldval = *addr2;
+    uint32_t newval = oldval;
+    switch (op) {
+    case 0: newval = (uint32_t)oparg; break;                /* FUTEX_OP_SET */
+    case 1: newval = oldval + (uint32_t)oparg; break;       /* FUTEX_OP_ADD */
+    case 2: newval = oldval | (uint32_t)oparg; break;       /* FUTEX_OP_OR */
+    case 3: newval = oldval & ~(uint32_t)oparg; break;      /* FUTEX_OP_ANDN */
+    case 4: newval = oldval ^ (uint32_t)oparg; break;       /* FUTEX_OP_XOR */
+    default: pthread_mutex_unlock(&g_futex_lock); return -ILX_ENOSYS;
+    }
+    *addr2 = newval;
+
+    int woke = 0;
+    if (nwake != 0) {
+        waiter **pp = &g_futex_buckets[bucket_of(addr)];
+        while (*pp && (nwake < 0 || woke < nwake)) {
+            waiter *w = *pp;
+            if (w->woken || w->addr != addr) { pp = &w->next; continue; }
+            w->woken = 1; *pp = w->next; w->next = NULL;
+            pthread_cond_signal(&w->cv);
+            woke++;
+        }
+    }
+    int cond = 0;
+    switch (cmp) {
+    case 0: cond = ((int32_t)oldval == cmparg); break;      /* EQ */
+    case 1: cond = ((int32_t)oldval != cmparg); break;      /* NE */
+    case 2: cond = ((int32_t)oldval <  cmparg); break;      /* LT */
+    case 3: cond = ((int32_t)oldval <= cmparg); break;      /* LE */
+    case 4: cond = ((int32_t)oldval >  cmparg); break;      /* GT */
+    case 5: cond = ((int32_t)oldval >= cmparg); break;      /* GE */
+    }
+    if (cond && nwake2 != 0) {
+        int woke2 = 0;
+        waiter **pp = &g_futex_buckets[bucket_of(addr2)];
+        while (*pp && (nwake2 < 0 || woke2 < nwake2)) {
+            waiter *w = *pp;
+            if (w->woken || w->addr != addr2) { pp = &w->next; continue; }
+            w->woken = 1; *pp = w->next; w->next = NULL;
+            pthread_cond_signal(&w->cv);
+            woke2++;
+        }
+        woke += woke2;
+    }
+    pthread_mutex_unlock(&g_futex_lock);
+    return woke;
 }
 
 /* ------------------------------------------------------------- signals -- */

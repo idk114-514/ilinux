@@ -16,6 +16,7 @@
  * on the way out, so this is the form we must produce).
  */
 #include "ilx.h"
+#include "hostcall.h"
 
 #include <termios.h>
 #include <sys/ioctl.h>
@@ -83,8 +84,28 @@ static void pty_remember(int num, const char *name)
 
 const char *ilx_pty_name_for(int num)
 {
-    for (int i = 0; i < PTY_MAX; i++) if (g_ptys[i].num == num) return g_ptys[i].name;
+    if (num < 0) return NULL;
+    for (int i = 0; i < PTY_MAX; i++)
+        if (g_ptys[i].name[0] && g_ptys[i].num == num) return g_ptys[i].name;
+    /* Fallback for PTYs inherited across execve or received via SCM_RIGHTS
+       (e.g. OpenSSH privsep child opening /dev/pts/N allocated by monitor). */
+    static _Thread_local char fallback[32];
+    snprintf(fallback, sizeof fallback, "/dev/ttys%03d", num);
+    if (access(fallback, F_OK) == 0) return fallback;
     return NULL;
+}
+
+int ilx_pty_num_for(const char *darwin_name)
+{
+    if (!darwin_name || !darwin_name[0]) return -1;
+    for (int i = 0; i < PTY_MAX; i++)
+        if (g_ptys[i].name[0] && strcmp(g_ptys[i].name, darwin_name) == 0)
+            return g_ptys[i].num;
+    /* Also handle inherited Darwin PTYs (e.g. from iOS GUI Terminal App: /dev/ttys000 -> 0). */
+    if (strncmp(darwin_name, "/dev/ttys", 9) == 0 &&
+        darwin_name[9] >= '0' && darwin_name[9] <= '9')
+        return atoi(darwin_name + 9);
+    return -1;
 }
 
 #define DW_TIOCGETA 0x40487413UL
@@ -313,6 +334,7 @@ static void tty_dbg_pgrp(const char *what, int fd, int want, int err)
 long ilx_tty_ioctl(int fd, uint64_t req, uint64_t arg)
 {
     struct termios d;
+    if (getenv("ILX_TTYDBG")) fprintf(stderr, "[tty] ioctl fd=%d req=%#llx arg=%#llx\n", fd, (unsigned long long)req, (unsigned long long)arg);
     switch (req) {
     case LX_TCGETS:
         if (ioctl(fd, DW_TIOCGETA, &d) != 0) return -(long)errno;
@@ -395,7 +417,10 @@ long ilx_tty_ioctl(int fd, uint64_t req, uint64_t arg)
         /* The guest wants the number; the kernel will only give the name. */
         char name[128];
         memset(name, 0, sizeof name);
-        if (ioctl(fd, DW_TIOCPTYGNAME, name) != 0) return -(long)errno;
+        if (ioctl(fd, DW_TIOCPTYGNAME, name) != 0) {
+            if (getenv("ILX_TTYDBG")) fprintf(stderr, "[tty] GPTN fd=%d failed errno=%d\n", fd, errno);
+            return -(long)errno;
+        }
         const char *digits = name + strlen(name);
         while (digits > name && digits[-1] >= '0' && digits[-1] <= '9') digits--;
         int n = atoi(digits);

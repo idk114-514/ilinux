@@ -13,6 +13,7 @@
  * (see ilx_trap), so libc calls such as strlen() and stat() are safe to use.
  */
 #include "ilx.h"
+#include "hostcall.h"
 
 #include <dirent.h>
 #include <errno.h>
@@ -276,17 +277,94 @@ void ilx_full_closed(int fd)
  */
 static char g_shared[2048];
 
+/* Resolve ilinux's standalone guest-libs/ directory (for /ilx/lib). */
+static const char *ilx_libs_dir(void)
+{
+    static char g_libs_dir[2048];
+    if (g_libs_dir[0]) return g_libs_dir;
+    const char *env = getenv("ILX_LIBS");
+    if (env && env[0]) {
+        char rp[2048];
+        if (realpath(env, rp)) snprintf(g_libs_dir, sizeof g_libs_dir, "%s", rp);
+        else snprintf(g_libs_dir, sizeof g_libs_dir, "%s", env);
+        return g_libs_dir;
+    }
+    char exe[2048], rp[2048];
+    uint32_t esz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &esz) == 0) {
+        const char *p = realpath(exe, rp) ? rp : exe;
+        char dir[2048];
+        snprintf(dir, sizeof dir, "%s", p);
+        char *sl = strrchr(dir, '/');
+        if (sl) *sl = 0;
+        char cand[2048];
+        struct stat st;
+        snprintf(cand, sizeof cand, "%s/guest-libs", dir);
+        if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
+            snprintf(g_libs_dir, sizeof g_libs_dir, "%s", cand);
+        } else {
+            snprintf(cand, sizeof cand, "%s/../guest-libs", dir);
+            if (realpath(cand, rp)) snprintf(g_libs_dir, sizeof g_libs_dir, "%s", rp);
+            else snprintf(g_libs_dir, sizeof g_libs_dir, "%s", cand);
+        }
+    }
+    return g_libs_dir;
+}
+
+/* Backing placeholder dir for /ilx (contains a `lib` entry so `ls /ilx` and
+   `cd /ilx/lib && cd ..` work seamlessly without touching host or rootfs `/`). */
+static const char *ilx_virtual_dir(void)
+{
+    static char vdir[2048];
+    if (vdir[0]) return vdir;
+    const char *base = g_absroot[0] ? g_absroot : g_root;
+    if (base && base[0])
+        snprintf(vdir, sizeof vdir, "%s/tmp/.ilx-virtual", base);
+    else
+        snprintf(vdir, sizeof vdir, "/tmp/.ilx-virtual");
+    mkdir(vdir, 0755);
+    char sub[2200];
+    snprintf(sub, sizeof sub, "%s/lib", vdir);
+    mkdir(sub, 0755);
+    return vdir;
+}
+
 /* The guest's name for a host path: strip the root, keep the leading slash.
    Used by /proc/self/maps, which must name files the way the guest named them. */
 void ilx_fs_guest_path(const char *host, char *out, size_t n)
 {
     if (!host || !host[0]) { snprintf(out, n, ""); return; }
+    const char *ld = ilx_libs_dir();
+    if (ld && ld[0]) {
+        size_t ll = strlen(ld);
+        if (strncmp(host, ld, ll) == 0 && (host[ll] == '/' || host[ll] == 0)) {
+            snprintf(out, n, "/ilx/lib%s", host + ll);
+            return;
+        }
+    }
+    const char *vd = ilx_virtual_dir();
+    if (vd && vd[0]) {
+        size_t vl = strlen(vd);
+        if (strncmp(host, vd, vl) == 0 && (host[vl] == '/' || host[vl] == 0)) {
+            snprintf(out, n, "/ilx%s", host + vl);
+            return;
+        }
+    }
     const char *base = g_absroot[0] ? g_absroot : g_root;
     size_t bl = base ? strlen(base) : 0;
-    if (bl && strncmp(host, base, bl) == 0) {
+    if (bl && strncmp(host, base, bl) == 0 && (host[bl] == '/' || host[bl] == 0)) {
         const char *rest = host + bl;
         if (rest[0] == 0) rest = "/";
         snprintf(out, n, "%s", rest);
+        return;
+    }
+    /* When isolated (no host-branch sharing), present host paths cleanly under /host
+       so `cd /host/var/mobile && pwd` prints `/host/private/var/mobile`. */
+    if (!g_shared[0] && host[0] == '/' &&
+        strncmp(host, "/dev/", 5) != 0 && strcmp(host, "/dev") != 0 &&
+        strncmp(host, "/host/", 6) != 0 && strcmp(host, "/host") != 0) {
+        if (strcmp(host, "/") == 0) snprintf(out, n, "/host");
+        else snprintf(out, n, "/host%s", host);
         return;
     }
     snprintf(out, n, "%s", host);
@@ -296,9 +374,15 @@ void ilx_fs_share_here(void)
 {
     char cwd[2048];
     g_shared[0] = 0;
+    /* When ILX_NO_SHARE_CWD=1 (default in iLinux.app), isolate guest "/" completely
+       so host paths like /private never bleed into "/", while host "/" remains
+       cleanly accessible at /host. */
+    if (getenv("ILX_NO_SHARE_CWD")) return;
     if (!getcwd(cwd, sizeof cwd)) return;
     size_t n = strlen(cwd);
     while (n > 1 && cwd[n - 1] == '/') cwd[--n] = 0;
+    /* If already started inside the guest root, no host branch needs sharing. */
+    if (under_root(cwd)) return;
     if (n && n < sizeof g_shared) memcpy(g_shared, cwd, n + 1);
 }
 
@@ -492,7 +576,7 @@ static int resolve_under_root(char *path, size_t cap, int follow, int depth)
                 strncmp(next_rem, "/dev/tty", 8) == 0 ||
                 strncmp(next_rem, "/dev/shm", 8) == 0 ||
                 strncmp(next_rem, "/host/", 6) == 0 || strcmp(next_rem, "/host") == 0 ||
-                strncmp(next_rem, "/ilx/lib/", 9) == 0 || strcmp(next_rem, "/ilx/lib") == 0 ||
+                strncmp(next_rem, "/ilx/", 5) == 0 || strcmp(next_rem, "/ilx") == 0 ||
                 strncmp(next_rem, "/tmp/.X11-unix", 14) == 0 ||
                 strncmp(next_rem, "/tmp/.virgl_test", 16) == 0 ||
                 under_shared(next_rem)) {
@@ -574,42 +658,39 @@ static int fs_path_depth(const char *guest, char *out, size_t outsz, int follow,
        host one explicit name keeps the rest of the namespace honest, which is
        the same thing containers do. */
     if (strncmp(guest, "/host/", 6) == 0 || strcmp(guest, "/host") == 0) {
+        if (strcmp(guest, "/host/..") == 0 || strcmp(guest, "/host/../") == 0) {
+            const char *b0 = g_absroot[0] ? g_absroot : g_root;
+            if (strlen(b0) + 1 > outsz) return -36;
+            strcpy(out, b0);
+            return 0;
+        }
         const char *h = guest[5] ? guest + 5 : "/";
         if (strlen(h) + 1 > outsz) return -36;
         strcpy(out, h);
         return 0;
     }
+    /* /ilx and /ilx/lib map to ilinux's standalone distro-independent
+       guest-libs/ folder (outside the Linux rootfs, works on musl & glibc). */
+    if (strcmp(guest, "/ilx") == 0 || strcmp(guest, "/ilx/") == 0 ||
+        strcmp(guest, "/ilx/.") == 0 || strcmp(guest, "/ilx/lib/..") == 0) {
+        const char *vd = ilx_virtual_dir();
+        if (!vd || !vd[0]) return -ILX_ENOENT;
+        if (strlen(vd) + 1 > outsz) return -36;
+        strcpy(out, vd);
+        return 0;
+    }
+    if (strcmp(guest, "/ilx/..") == 0) {
+        const char *b0 = g_absroot[0] ? g_absroot : g_root;
+        if (!b0 || !b0[0]) b0 = "/";
+        if (strlen(b0) + 1 > outsz) return -36;
+        strcpy(out, b0);
+        return 0;
+    }
     if (strncmp(guest, "/ilx/lib/", 9) == 0 || strcmp(guest, "/ilx/lib") == 0) {
-        static char g_libs_dir[2048];
-        if (!g_libs_dir[0]) {
-            const char *env = getenv("ILX_LIBS");
-            if (env && env[0]) {
-                snprintf(g_libs_dir, sizeof g_libs_dir, "%s", env);
-            } else {
-                char exe[2048], rp[2048];
-                uint32_t esz = sizeof exe;
-                if (_NSGetExecutablePath(exe, &esz) == 0) {
-                    const char *p = realpath(exe, rp) ? rp : exe;
-                    char dir[2048];
-                    snprintf(dir, sizeof dir, "%s", p);
-                    char *sl = strrchr(dir, '/');
-                    if (sl) *sl = 0;
-                    char cand[2048];
-                    struct stat st;
-                    snprintf(cand, sizeof cand, "%s/guest-libs", dir);
-                    if (stat(cand, &st) == 0 && S_ISDIR(st.st_mode)) {
-                        snprintf(g_libs_dir, sizeof g_libs_dir, "%s", cand);
-                    } else {
-                        snprintf(cand, sizeof cand, "%s/../guest-libs", dir);
-                        if (realpath(cand, rp)) snprintf(g_libs_dir, sizeof g_libs_dir, "%s", rp);
-                        else snprintf(g_libs_dir, sizeof g_libs_dir, "%s", cand);
-                    }
-                }
-            }
-        }
-        if (!g_libs_dir[0]) return -ILX_ENOENT;
+        const char *ld = ilx_libs_dir();
+        if (!ld || !ld[0]) return -ILX_ENOENT;
         const char *rest = guest[8] ? guest + 8 : "";
-        if (snprintf(out, outsz, "%s%s", g_libs_dir, rest) >= (int)outsz) return -36;
+        if (snprintf(out, outsz, "%s%s", ld, rest) >= (int)outsz) return -36;
         return 0;
     }
     /*
@@ -759,6 +840,27 @@ int ilx_fs_path_at(int dirfd, const char *guest, char *out, size_t outsz)
 /* ---------------------------------------------------------------- stat */
 /* Linux and Darwin lay their stat structures out differently; translate. */
 
+#ifdef __aarch64__
+/* Linux aarch64 struct stat (asm-generic/stat.h, 128 bytes). */
+struct lx_stat {
+    uint64_t st_dev;
+    uint64_t st_ino;
+    uint32_t st_mode;
+    uint32_t st_nlink;
+    uint32_t st_uid;
+    uint32_t st_gid;
+    uint64_t st_rdev;
+    uint64_t __pad1;
+    int64_t  st_size;
+    int32_t  st_blksize;
+    int32_t  __pad2;
+    int64_t  st_blocks;
+    int64_t  st_atime_sec; uint64_t st_atime_nsec;
+    int64_t  st_mtime_sec; uint64_t st_mtime_nsec;
+    int64_t  st_ctime_sec; uint64_t st_ctime_nsec;
+    uint32_t __lx_unused[2];
+};
+#else
 struct lx_stat {
     uint64_t st_dev;
     uint64_t st_ino;
@@ -776,13 +878,18 @@ struct lx_stat {
     int64_t  st_ctime_sec; uint64_t st_ctime_nsec;
     int64_t  __lx_unused[3];   /* "__unused" is a macro on Darwin */
 };
+#endif
 
 static void stat_to_linux(const struct stat *s, struct lx_stat *l)
 {
     memset(l, 0, sizeof *l);
     l->st_dev     = (uint64_t)s->st_dev;
     l->st_ino     = (uint64_t)s->st_ino;
+#ifdef __aarch64__
+    l->st_nlink   = (uint32_t)s->st_nlink;
+#else
     l->st_nlink   = (uint64_t)s->st_nlink;
+#endif
     l->st_mode    = (uint32_t)s->st_mode;
     /*
      * The guest runs as root, in the way a container does: uid 0 is what it is
@@ -798,7 +905,11 @@ static void stat_to_linux(const struct stat *s, struct lx_stat *l)
     l->st_gid     = 0;
     l->st_rdev    = (uint64_t)s->st_rdev;
     l->st_size    = (int64_t)s->st_size;
+#ifdef __aarch64__
+    l->st_blksize = (int32_t)s->st_blksize;
+#else
     l->st_blksize = (int64_t)s->st_blksize;
+#endif
     l->st_blocks  = (int64_t)s->st_blocks;
     l->st_atime_sec  = s->st_atimespec.tv_sec;  l->st_atime_nsec  = (uint64_t)s->st_atimespec.tv_nsec;
     l->st_mtime_sec  = s->st_mtimespec.tv_sec;  l->st_mtime_nsec  = (uint64_t)s->st_mtimespec.tv_nsec;
@@ -830,33 +941,81 @@ void ilx_fs_set_proc_cwd_fd(int fd) { g_proc_cwd_fd = fd; }
 
 const char *ilx_fs_proc_cwd(void) { return g_proc_cwd[0] ? g_proc_cwd : NULL; }
 
+/* Lexically normalize an absolute path (collapse //, /./, and foo/..) so
+   /sys/., /sys/.., /sys/devices/system/cpu/.. resolve accurately before
+   ilx_proc_match() checks whether the path still belongs to /proc or /sys. */
+static const char *norm_abs_path(const char *in, char *out, size_t cap)
+{
+    if (!in || in[0] != '/' || cap < 2) return in;
+    const char *segs[128];
+    size_t slens[128];
+    int nseg = 0;
+    const char *p = in;
+    while (*p) {
+        while (*p == '/') p++;
+        if (!*p) break;
+        const char *s = p;
+        while (*p && *p != '/') p++;
+        size_t len = (size_t)(p - s);
+        if (len == 1 && s[0] == '.') continue;
+        if (len == 2 && s[0] == '.' && s[1] == '.') {
+            if (nseg > 0) nseg--;
+            continue;
+        }
+        if (nseg < 128) { segs[nseg] = s; slens[nseg] = len; nseg++; }
+    }
+    if (nseg == 0) { out[0] = '/'; out[1] = 0; return out; }
+    size_t pos = 0;
+    for (int i = 0; i < nseg; i++) {
+        if (pos + 1 + slens[i] + 1 > cap) return in;
+        out[pos++] = '/';
+        memcpy(out + pos, segs[i], slens[i]);
+        pos += slens[i];
+    }
+    out[pos] = 0;
+    return out;
+}
+
+static const char *proc_join_at(int dirfd, const char *p, char *buf, size_t n)
+{
+    if (!p) return p;
+    if (p[0] == '/') {
+        if ((strncmp(p, "/proc", 5) == 0 && (p[5] == '/' || p[5] == 0)) ||
+            (strncmp(p, "/sys", 4) == 0  && (p[4] == '/' || p[4] == 0)))
+            return norm_abs_path(p, buf, n);
+        return p;
+    }
+    const char *base = NULL;
+    if (dirfd == -100 /* AT_FDCWD */) {
+        if (g_proc_cwd[0]) base = g_proc_cwd;
+    } else {
+        base = ilx_proc_dir_path(dirfd);
+    }
+    if (!base) return p;
+    if (p[0] == 0) { snprintf(buf, n, "%s", base); return buf; }
+    char tmp[2048];
+    if (snprintf(tmp, sizeof tmp, "%s/%s", base, p) >= (int)sizeof tmp) return p;
+    return norm_abs_path(tmp, buf, n);
+}
+
 static const char *proc_join(const char *p, char *buf, size_t n)
 {
-    if (!g_proc_cwd[0] || !p || p[0] == '/') return p;
-    /* `.` and `./x` are how a program that chdir()d here reaches its own
-       directory -- opendir(".") is the first thing `ls` does. */
-    if (p[0] == '.' && (p[1] == '/' || p[1] == 0)) {
-        p += (p[1] == '/') ? 2 : 1;
-        if (!p[0]) { snprintf(buf, n, "%s", g_proc_cwd); return buf; }
-    }
-    if (p[0] == '.' && p[1] == '.' && p[2] == 0) {   /* the parent of /proc is / */
-        snprintf(buf, n, "/");
-        return buf;
-    }
-    if (snprintf(buf, n, "%s/%s", g_proc_cwd, p) >= (int)n) return p;
-    return buf;
+    return proc_join_at(-100 /* AT_FDCWD */, p, buf, n);
 }
 
 /* flags: 0 = stat, 1 = lstat, 2 = fstat on a host fd */
 long ilx_fs_stat_at(int dirfd, const char *guest, void *buf, int kind)
 {
-    /* The *at variant needs the /proc hook too: that is the path `ls -l` and
-       every fstatat()-based program take, and without it /proc/self/cwd and
-       /proc/self/fd/0 came back as "No such file or directory". */
+    /* The *at variant needs the /proc & /sys hook too (for ls -l, lscpu,
+       ul_path_open/fstatat on materialized synthetic dirfds). */
     char pj[2048];
-    guest = proc_join(guest, pj, sizeof pj);
-    if (dirfd == -100 /* AT_FDCWD */ && guest && guest[0] == '/' && ilx_proc_match(guest))
+    guest = proc_join_at(dirfd, guest, pj, sizeof pj);
+    if (guest && guest[0] == '/' && ilx_proc_match(guest))
         return ilx_fs_stat(guest, buf, kind, 0);
+#ifdef ILX_MOD_AUDIO
+    if (guest && guest[0] == '/' && ilx_audio_match_path(guest))
+        return ilx_fs_stat(guest, buf, kind, 0);
+#endif
     char host[2048];
     int e = ilx_fs_path_at_ex(dirfd, guest, host, sizeof host, kind != 1);
     if (e) return e;
@@ -872,6 +1031,35 @@ long ilx_fs_stat(const char *guest, void *buf, int kind, int fd)
        `test -e /proc/self/stat` agrees with open(). */
     char pj[2048];
     guest = proc_join(guest, pj, sizeof pj);
+    if (kind != 2 && guest && strcmp(guest, "/dev/kmsg") == 0) {
+        char host[2048];
+        if (ilx_fs_path("/tmp/.ilx-kmsg", host, sizeof host) == 0) {
+            int tfd = open(host, O_RDONLY | O_CREAT, 0644);
+            if (tfd >= 0) {
+                r = fstat(tfd, &s);
+                close(tfd);
+                if (r == 0) {
+                    s.st_mode = (s.st_mode & ~S_IFMT) | S_IFCHR;
+                    stat_to_linux(&s, (struct lx_stat *)buf);
+                    return 0;
+                }
+            }
+        }
+    }
+#ifdef ILX_MOD_AUDIO
+    if (kind != 2 && guest) {
+        int ak = ilx_audio_match_path(guest);
+        if (ak) {
+            memset(&s, 0, sizeof s);
+            s.st_mode  = S_IFCHR | 0666;
+            s.st_nlink = 1;
+            s.st_rdev  = (dev_t)((14 << 8) | (ak == 2 ? 0 : 3));
+            s.st_ino   = (ino_t)(0x710000ULL + (uint64_t)ak);
+            stat_to_linux(&s, (struct lx_stat *)buf);
+            return 0;
+        }
+    }
+#endif
     if (kind != 2 && guest && guest[0] == '/' && ilx_proc_match(guest)) {
         if (!ilx_proc_exists(guest)) return -ILX_ENOENT;
         if (kind == 1 /* lstat */ && ilx_proc_is_link(guest)) {
@@ -893,14 +1081,32 @@ long ilx_fs_stat(const char *guest, void *buf, int kind, int fd)
             return 0;
         }
         r = fstat((int)tfd, &s);
+        ilx_proc_closed((int)tfd);
         close((int)tfd);
         if (r != 0) return -(long)errno;
+        /* Distinct virtual st_dev for /proc (5) and /sys (6) so systemd/path_is_mount_point
+           recognizes them as mounted filesystems separate from "/". */
+        s.st_dev = (strncmp(guest, "/sys", 4) == 0) ? (dev_t)6 : (dev_t)5;
         stat_to_linux(&s, (struct lx_stat *)buf);
         return 0;
     }
     if (kind == 2) {
+#ifdef ILX_MOD_AUDIO
+        if (ilx_audio_is(fd)) {
+            memset(&s, 0, sizeof s);
+            s.st_mode  = S_IFCHR | 0666;
+            s.st_nlink = 1;
+            s.st_rdev  = (dev_t)((14 << 8) | 3);
+            s.st_ino   = 0x710001ULL;
+            stat_to_linux(&s, (struct lx_stat *)buf);
+            return 0;
+        }
+#endif
         r = fstat(fd, &s);
         if (r != 0) return -(long)errno;
+        const char *pd = ilx_proc_dir_path(fd);
+        if (pd && strncmp(pd, "/proc", 5) == 0) s.st_dev = (dev_t)5;
+        else if (pd && strncmp(pd, "/sys", 4) == 0) s.st_dev = (dev_t)6;
         stat_to_linux(&s, (struct lx_stat *)buf);
         return 0;
     }
@@ -937,8 +1143,14 @@ long ilx_fs_stat_host(const char *host, void *buf, int kind)
 #define LX_O_TRUNC      01000
 #define LX_O_APPEND     02000
 #define LX_O_NONBLOCK   04000
+#ifdef __aarch64__
+/* Linux aarch64 overrides O_DIRECTORY and O_NOFOLLOW (arch/arm64/include/uapi/asm/fcntl.h). */
+#define LX_O_DIRECTORY  040000
+#define LX_O_NOFOLLOW   0100000
+#else
 #define LX_O_DIRECTORY  0200000
 #define LX_O_NOFOLLOW   0400000
+#endif
 #define LX_O_CLOEXEC    02000000
 #define LX_O_SYNC       04010000
 
@@ -950,16 +1162,31 @@ long ilx_fs_open(const char *guest, int lxflags, int mode)
 long ilx_fs_open_at(int dirfd, const char *guest, int lxflags, int mode)
 {
     char pj[2048];
-    guest = proc_join(guest, pj, sizeof pj);
+    guest = proc_join_at(dirfd, guest, pj, sizeof pj);
+    if (guest && strcmp(guest, "/dev/kmsg") == 0) {
+        char host[2048];
+        if (ilx_fs_path("/tmp/.ilx-kmsg", host, sizeof host) == 0) {
+            int f = (lxflags & 3);
+            if (f != O_RDONLY) f |= O_CREAT | O_APPEND;
+            else               f |= O_CREAT;
+            int fd = open(host, f, 0644);
+            return fd < 0 ? -(long)errno : fd;
+        }
+        return -ILX_ENOENT;
+    }
     if (guest && strcmp(guest, "/dev/full") == 0) {
         int fd = open("/dev/zero", O_RDWR);
         if (fd < 0) return -(long)errno;
         ilx_full_register(fd);
         return fd;
     }
-    /* /proc is synthesized (src/proc.c); it has to be intercepted before any
-       path translation, because none of it exists on the host. */
-    if (dirfd == -100 /* AT_FDCWD */ && guest && guest[0] == '/' && ilx_proc_match(guest)) {
+#ifdef ILX_MOD_AUDIO
+    if (guest && ilx_audio_match_path(guest))
+        return ilx_audio_open(guest, lxflags);
+#endif
+    /* /proc and /sys are synthesized (src/proc.c); intercept before any path
+       translation (including relative openat on a synthetic dirfd, used by lscpu). */
+    if (guest && guest[0] == '/' && ilx_proc_match(guest)) {
         long fd = ilx_proc_open(guest, lxflags, mode);
         if (fd >= 0) return fd;
         if (fd != -2) return fd;                  /* a real error */
@@ -1007,6 +1234,8 @@ long ilx_fs_readlink(const char *guest, char *buf, size_t n)
 
 long ilx_fs_readlink_at(int dirfd, const char *guest, char *buf, size_t n)
 {
+    char pj[2048];
+    guest = proc_join_at(dirfd, guest, pj, sizeof pj);
     if (dirfd == -100 /* AT_FDCWD */ || (guest && guest[0] == '/'))
         return ilx_fs_readlink(guest, buf, n);
     char host[2048];
@@ -1016,19 +1245,25 @@ long ilx_fs_readlink_at(int dirfd, const char *guest, char *buf, size_t n)
     return r < 0 ? -(long)errno : (long)r;
 }
 
-long ilx_fs_access(const char *guest, int mode)
+long ilx_fs_access_at(int dirfd, const char *guest, int mode)
 {
-    /* The synthetic /proc has to answer access() too: htop decides whether to
-       run at all with access("/proc", R_OK) -- "Error: could not read procfs" --
-       and there is no such directory in the guest's root. */
     char pj[2048];
-    guest = proc_join(guest, pj, sizeof pj);
+    guest = proc_join_at(dirfd, guest, pj, sizeof pj);
     if (guest && guest[0] == '/' && ilx_proc_match(guest))
         return ilx_proc_exists(guest) ? 0 : -ILX_ENOENT;
+#ifdef ILX_MOD_AUDIO
+    if (guest && guest[0] == '/' && ilx_audio_match_path(guest))
+        return 0;
+#endif
     char host[2048];
-    int e = ilx_fs_path(guest, host, sizeof host);
+    int e = ilx_fs_path_at(dirfd, guest, host, sizeof host);
     if (e) return e;
     return access(host, mode) == 0 ? 0 : -(long)errno;
+}
+
+long ilx_fs_access(const char *guest, int mode)
+{
+    return ilx_fs_access_at(-100 /* AT_FDCWD */, guest, mode);
 }
 
 /* ------------------------------------------------------------ getdents64 */
@@ -1107,6 +1342,29 @@ static long getdents_from(DIR *d, void *buf, size_t len)
    never open()s it (it is its cwd), so the cursor has to be kept here, and a
    fresh copy per call would restart the listing and make `ls` loop forever. */
 static DIR *g_proc_cwd_dir;
+
+/* Signal-safe check used by the lseek(fd, 0, SEEK_SET) fast path so
+   rewinddir() resets cached DIR* streams without slowing regular file seeks. */
+int ilx_fs_is_dir_cached(int fd)
+{
+    if (g_proc_cwd_dir && fd == g_proc_cwd_fd) return 1;
+    for (int i = 0; i < ILX_MAX_DIRS; i++)
+        if (g_dirs[i].d && g_dirs[i].fd == fd) return 1;
+    return 0;
+}
+
+void ilx_fs_rewind_dir(int fd)
+{
+    if (g_proc_cwd_dir && fd == g_proc_cwd_fd) {
+        closedir(g_proc_cwd_dir);
+        g_proc_cwd_dir = NULL;
+    }
+    for (int i = 0; i < ILX_MAX_DIRS; i++) {
+        if (g_dirs[i].d && g_dirs[i].fd == fd) {
+            rewinddir(g_dirs[i].d);
+        }
+    }
+}
 
 long ilx_fs_getdents64(int fd, void *buf, size_t len)
 {

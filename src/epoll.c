@@ -128,8 +128,15 @@ long ilx_epoll_create(int flags)
     return e->handle;
 }
 
-/* Linux struct epoll_event is { uint32 events; uint64 data; } __packed = 12. */
-static uint64_t ev_data(const unsigned char *p) { uint64_t d; memcpy(&d, p + 4, 8); return d; }
+/* Linux struct epoll_event: 12 bytes packed on x86_64, 16 bytes aligned on aarch64. */
+#ifdef __aarch64__
+#define LX_EPOLL_EV_SIZE  16
+#define LX_EPOLL_DATA_OFF 8
+#else
+#define LX_EPOLL_EV_SIZE  12
+#define LX_EPOLL_DATA_OFF 4
+#endif
+static uint64_t ev_data(const unsigned char *p) { uint64_t d; memcpy(&d, p + LX_EPOLL_DATA_OFF, 8); return d; }
 static uint32_t ev_events(const unsigned char *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 
 static void ep_filter_del(ep_set *e, int fd, int16_t filter)
@@ -357,8 +364,9 @@ long ilx_epoll_wait(int epfd, void *events, int maxevents, int timeout_ms, const
 
         got &= (it->events | LX_EPOLLERR | LX_EPOLLHUP);   /* only what was asked for */
         if (!got) continue;
-        memcpy(out + out_n * 12, &got, 4);
-        memcpy(out + out_n * 12 + 4, &it->data, 8);
+        memset(out + out_n * LX_EPOLL_EV_SIZE, 0, LX_EPOLL_EV_SIZE);
+        memcpy(out + out_n * LX_EPOLL_EV_SIZE, &got, 4);
+        memcpy(out + out_n * LX_EPOLL_EV_SIZE + LX_EPOLL_DATA_OFF, &it->data, 8);
         out_n++;
         if (it->events & LX_EPOLLONESHOT) it->events = 0;
     }
@@ -412,8 +420,9 @@ long ilx_eventfd_create(unsigned initval, int flags)
 
     int fds[2];
     if (pipe(fds) != 0) { pthread_mutex_unlock(&g_evs_lock); return -(long)errno; }
-    /* The write end is ours alone, and must not block. */
+    /* The write end is ours alone, and must not block or leak across exec. */
     fcntl(fds[1], F_SETFL, fcntl(fds[1], F_GETFL, 0) | O_NONBLOCK);
+    fcntl(fds[1], F_SETFD, FD_CLOEXEC);
 
     ev_item *e = &g_evs[slot];
     e->used = 1;
@@ -442,9 +451,15 @@ long ilx_eventfd_write(int fd, const void *buf, size_t len)
     if (v == 0xffffffffffffffffULL) return -22;          /* Linux: EINVAL */
     pthread_mutex_lock(&g_evs_lock);
     if (e->counter + v < e->counter) { pthread_mutex_unlock(&g_evs_lock); return -DW_EAGAIN; }
-    int was_zero = (e->counter == 0);
     e->counter += v;
-    if (was_zero) { char b = 1; ssize_t w = write(e->write_fd, &b, 1); (void)w; }
+    /* Always write a wake byte to the pipe so EPOLLET (kqueue EV_CLEAR) gets a
+       fresh edge even when counter was already non-zero (required by Rust mio::Waker
+       used in Firefox audioipc2). */
+    if (v > 0) {
+        char b = 1;
+        ssize_t w = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_write, e->write_fd, (long)(uintptr_t)&b, 1);
+        (void)w;
+    }
     pthread_mutex_unlock(&g_evs_lock);
     return 8;
 }
@@ -457,9 +472,13 @@ long ilx_eventfd_read(int fd, void *buf, size_t len)
     pthread_mutex_lock(&g_evs_lock);
     int blocking = !(fcntl(fd, F_GETFL, 0) & O_NONBLOCK);
     while (e->counter == 0) {
+        /* Drain any stale wake bytes before blocking or returning EAGAIN. */
+        if (blocking) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        char junk[64];
+        while (ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)(uintptr_t)junk, sizeof junk) > 0) { }
+        if (blocking) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
         pthread_mutex_unlock(&g_evs_lock);
         if (!blocking) return -DW_EAGAIN;
-        /* Wait for a writer: the pipe carries exactly "counter > 0". */
         char b;
         long r = ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)(uintptr_t)&b, 1);
         if (r < 0) return r;
@@ -467,9 +486,11 @@ long ilx_eventfd_read(int fd, void *buf, size_t len)
     }
     uint64_t v = e->semaphore ? 1 : e->counter;
     e->counter -= v;
-    if (e->counter == 0) {                 /* drain the "readable" byte */
-        char b;
-        ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)(uintptr_t)&b, 1);
+    if (e->counter == 0) {                 /* drain all queued wake bytes */
+        if (blocking) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) | O_NONBLOCK);
+        char junk[64];
+        while (ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_read, fd, (long)(uintptr_t)junk, sizeof junk) > 0) { }
+        if (blocking) fcntl(fd, F_SETFL, fcntl(fd, F_GETFL, 0) & ~O_NONBLOCK);
     }
     pthread_mutex_unlock(&g_evs_lock);
     memcpy(buf, &v, 8);

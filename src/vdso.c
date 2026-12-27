@@ -30,8 +30,13 @@ extern unsigned char ilx_vdso_code_start[];
 extern unsigned char ilx_vdso_code_end[];
 extern unsigned char ilx_vdso_clock_gettime[];
 extern unsigned char ilx_vdso_gettimeofday[];
+#ifdef __aarch64__
+extern unsigned char ilx_vdso_clock_getres[];
+extern unsigned char ilx_vdso_rt_sigreturn[];
+#else
 extern unsigned char ilx_vdso_time[];
 extern unsigned char ilx_vdso_getcpu[];
+#endif
 
 struct ilx_vdso_data {
     uint64_t tsc_base;
@@ -85,23 +90,38 @@ static uint32_t elf_hash(const char *s)
 
 static inline uint64_t read_tsc(void)
 {
+#ifdef __aarch64__
+    uint64_t v = 0;
+    __asm__ volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
     uint32_t lo, hi;
     __asm__ volatile("rdtsc" : "=a"(lo), "=d"(hi));
     return ((uint64_t)hi << 32) | lo;
+#endif
 }
 
 static int has_invariant_tsc(void)
 {
+#ifdef __aarch64__
+    return 1;
+#else
     uint32_t eax = 0x80000000U, ebx = 0, ecx = 0, edx = 0;
     __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
     if (eax < 0x80000007U) return 0;
     eax = 0x80000007U; ecx = 0;
     __asm__ volatile("cpuid" : "+a"(eax), "=b"(ebx), "=c"(ecx), "=d"(edx));
     return (edx & (1U << 8)) != 0;
+#endif
 }
 
 static uint64_t host_tsc_freq(void)
 {
+#ifdef __aarch64__
+    uint64_t freq = 0;
+    __asm__ volatile("mrs %0, cntfrq_el0" : "=r"(freq));
+    return freq;
+#else
     uint64_t freq = 0;
     size_t sz = sizeof freq;
     if (sysctlbyname("machdep.tsc.frequency", &freq, &sz, NULL, 0) == 0 &&
@@ -122,6 +142,7 @@ static uint64_t host_tsc_freq(void)
     } while (dns < target_ns);
     if (t1 <= t0 || dns == 0) return 0;
     return ((t1 - t0) * 1000000000ULL) / dns;
+#endif
 }
 
 uint64_t ilx_vdso_addr(void)
@@ -141,10 +162,11 @@ uint64_t ilx_vdso_init(void)
     size_t code_len = (size_t)(ilx_vdso_code_end - ilx_vdso_code_start);
     if (code_len == 0 || code_len > 0x700) return 0;
 
-    unsigned char *page = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+    size_t pgsz = (size_t)ILX_PAGE_SIZE;
+    unsigned char *page = mmap(NULL, pgsz, PROT_READ | PROT_WRITE,
                                MAP_PRIVATE | MAP_ANON, -1, 0);
     if (page == MAP_FAILED) return 0;
-    memset(page, 0, 4096);
+    memset(page, 0, pgsz);
 
     /* Offsets inside the 4 KB vDSO page. */
     const uint64_t OFF_PHDR   = 0x040;
@@ -182,7 +204,7 @@ uint64_t ilx_vdso_init(void)
     eh.e_ident[5] = ELFDATA2LSB;
     eh.e_ident[6] = 1;                  /* EV_CURRENT */
     eh.e_type     = ET_DYN;
-    eh.e_machine  = EM_X86_64;
+    eh.e_machine  = ILX_ELF_MACHINE;
     eh.e_version  = 1;
     eh.e_phoff    = OFF_PHDR;
     eh.e_ehsize   = sizeof(Elf64_Ehdr);
@@ -198,9 +220,9 @@ uint64_t ilx_vdso_init(void)
     ph[0].p_offset = 0;
     ph[0].p_vaddr  = 0;
     ph[0].p_paddr  = 0;
-    ph[0].p_filesz = 4096;
-    ph[0].p_memsz  = 4096;
-    ph[0].p_align  = 4096;
+    ph[0].p_filesz = pgsz;
+    ph[0].p_memsz  = pgsz;
+    ph[0].p_align  = pgsz;
 
     ph[1].p_type   = PT_DYNAMIC;
     ph[1].p_flags  = PF_R;
@@ -224,7 +246,25 @@ uint64_t ilx_vdso_init(void)
 
     uint32_t s_soname, s_ver;
     ADD_STR(s_soname, "linux-vdso.so.1");
-    ADD_STR(s_ver,    "LINUX_2.6");
+#ifdef __aarch64__
+    const char *ver_name = "LINUX_2.6.39";
+    ADD_STR(s_ver, ver_name);
+
+    uint64_t off_cgt  = OFF_CODE + (uint64_t)(ilx_vdso_clock_gettime - ilx_vdso_code_start);
+    uint64_t off_gtod = OFF_CODE + (uint64_t)(ilx_vdso_gettimeofday  - ilx_vdso_code_start);
+    uint64_t off_res  = OFF_CODE + (uint64_t)(ilx_vdso_clock_getres  - ilx_vdso_code_start);
+    uint64_t off_sret = OFF_CODE + (uint64_t)(ilx_vdso_rt_sigreturn  - ilx_vdso_code_start);
+
+    struct { const char *name; uint64_t val; } exports[4] = {
+        { "__kernel_clock_gettime", off_cgt  },
+        { "__kernel_gettimeofday",  off_gtod },
+        { "__kernel_clock_getres",  off_res  },
+        { "__kernel_rt_sigreturn",  off_sret },
+    };
+    int nexp = 4;
+#else
+    const char *ver_name = "LINUX_2.6";
+    ADD_STR(s_ver, ver_name);
 
     uint64_t off_cgt  = OFF_CODE + (uint64_t)(ilx_vdso_clock_gettime - ilx_vdso_code_start);
     uint64_t off_gtod = OFF_CODE + (uint64_t)(ilx_vdso_gettimeofday  - ilx_vdso_code_start);
@@ -241,12 +281,14 @@ uint64_t ilx_vdso_init(void)
         { "__vdso_getcpu",        off_cpu  },
         { "getcpu",               off_cpu  },
     };
+    int nexp = 8;
+#endif
 
-    /* 5. Symbol table at 0x400 (index 0 = STN_UNDEF, 1..8 = exports). */
+    /* 5. Symbol table at 0x400 (index 0 = STN_UNDEF, 1..nexp = exports). */
     Elf64_Sym *syms = (Elf64_Sym *)(page + OFF_SYMTAB);
     uint16_t *vsym = (uint16_t *)(page + OFF_VERSYM);
     vsym[0] = 0;
-    for (int i = 0; i < 8; i++) {
+    for (int i = 0; i < nexp; i++) {
         uint32_t noff;
         ADD_STR(noff, exports[i].name);
         syms[i + 1].st_name  = noff;
@@ -255,20 +297,20 @@ uint64_t ilx_vdso_init(void)
         syms[i + 1].st_shndx = 1;
         syms[i + 1].st_value = exports[i].val;
         syms[i + 1].st_size  = 64;
-        vsym[i + 1] = 2;                     /* LINUX_2.6 */
+        vsym[i + 1] = 2;
     }
     #undef ADD_STR
 
-    /* 6. SysV DT_HASH table at 0x200 (1 bucket chaining 1->2->...->8->0). */
+    /* 6. SysV DT_HASH table at 0x200 (1 bucket chaining 1->2->...->nexp->0). */
     uint32_t *ht = (uint32_t *)(page + OFF_HASH);
     ht[0] = 1;                          /* nbucket */
-    ht[1] = 9;                          /* nchain = 1 + 8 exports */
+    ht[1] = (uint32_t)(1 + nexp);       /* nchain */
     ht[2] = 1;                          /* bucket[0] -> sym 1 */
     ht[3] = 0;                          /* chain[0] = 0 */
-    for (int i = 1; i < 8; i++) ht[3 + i] = (uint32_t)(i + 1);
-    ht[3 + 8] = 0;
+    for (int i = 1; i < nexp; i++) ht[3 + i] = (uint32_t)(i + 1);
+    ht[3 + nexp] = 0;
 
-    /* 7. DT_VERDEF at 0x5c0: verdef #1 (BASE linux-vdso.so.1), #2 (LINUX_2.6). */
+    /* 7. DT_VERDEF at 0x5c0: verdef #1 (BASE linux-vdso.so.1), #2 (ver_name). */
     Elf64_Verdef *vd1 = (Elf64_Verdef *)(page + OFF_VERDEF);
     vd1->vd_version = 1;
     vd1->vd_flags   = 1;                /* VER_FLG_BASE */
@@ -287,7 +329,7 @@ uint64_t ilx_vdso_init(void)
     vd2->vd_flags   = 0;
     vd2->vd_ndx     = 2;
     vd2->vd_cnt     = 1;
-    vd2->vd_hash    = elf_hash("LINUX_2.6");
+    vd2->vd_hash    = elf_hash(ver_name);
     vd2->vd_aux     = sizeof(Elf64_Verdef);
     vd2->vd_next    = 0;
 
@@ -310,12 +352,15 @@ uint64_t ilx_vdso_init(void)
     };
     memcpy(page + OFF_DYN, dyn, sizeof dyn);
 
-    if (mprotect(page, 4096, PROT_READ | PROT_EXEC) != 0) {
-        munmap(page, 4096);
+    if (mprotect(page, pgsz, PROT_READ | PROT_EXEC) != 0) {
+        munmap(page, pgsz);
         return 0;
     }
+#ifdef __aarch64__
+    __builtin___clear_cache((char *)page, (char *)page + pgsz);
+#endif
 
     g_vdso_addr = (uint64_t)(uintptr_t)page;
-    ilx_maps_add(g_vdso_addr, g_vdso_addr + 4096, 5 /* r-x */, 0, "[vdso]");
+    ilx_maps_add(g_vdso_addr, g_vdso_addr + pgsz, 5 /* r-x */, 0, "[vdso]");
     return g_vdso_addr;
 }
