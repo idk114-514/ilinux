@@ -31,30 +31,6 @@
  */
 #include "ilx.h"
 
-#ifdef __aarch64__
-/* ptrace is x86_64-only for now; stub cleanly on arm64. */
-long ilx_ptrace(int request, int pid, void *addr, void *data) { (void)request; (void)pid; (void)addr; (void)data; return -ILX_ENOSYS; }
-void ilx_ptrace_init_from_env(void) {}
-int  ilx_ptrace_traced(void) { return 0; }
-void ilx_ptrace_note_nr(uint64_t nr) { (void)nr; }
-int  ilx_ptrace_entry_stopped(void) { return 0; }
-int  ilx_ptrace_mode(void) { return 0; }
-long ilx_ptrace_stop(ucontext_t *uc, int reason, int sig, long status) { (void)uc; (void)reason; (void)sig; (void)status; return 0; }
-void ilx_ptrace_exec_stop(uint64_t entry, uint64_t sp) { (void)entry; (void)sp; }
-void ilx_ptrace_exec_exit_stop(uint64_t entry, uint64_t sp) { (void)entry; (void)sp; }
-int  ilx_ptrace_exec_entry_pending(void) { return 0; }
-void ilx_ptrace_exit_event(int status) { (void)status; }
-int  ilx_ptrace_options(void) { return 0; }
-void ilx_ptrace_fork_child(void) {}
-int  ilx_ptrace_fault_stop(ucontext_t *uc, int sig) { (void)uc; (void)sig; return 0; }
-int  ilx_ptrace_take_resume_sig(void) { return 0; }
-void ilx_ptrace_publish_auxv(void) {}
-void ilx_ptrace_exit_stop(int status) { (void)status; }
-int  ilx_ptrace_is_child(int pid) { (void)pid; return 0; }
-long ilx_ptrace_wait(int pid, int options, int *status, int *real) { (void)pid; (void)options; (void)status; if (real) *real = 1; return 0; }
-long ilx_ptrace_wait_any(int options, int *status, int *out_pid, int *real, int *from_kernel) { (void)options; (void)status; (void)out_pid; (void)from_kernel; if (real) *real = 1; return 0; }
-#else
-
 #include <unistd.h>
 #include <fcntl.h>
 #include <errno.h>
@@ -64,6 +40,24 @@ long ilx_ptrace_wait_any(int options, int *status, int *out_pid, int *real, int 
 #include <sys/stat.h>
 #include <dirent.h>
 #include <sys/wait.h>
+
+#ifdef __aarch64__
+#define PT_NREGS       34          /* struct user_pt_regs: x0..x30, sp, pc, pstate */
+#define PT_REG_PC      32
+#define PT_REG_SP      31
+#define PT_REG_RET     0           /* x0 */
+#define PT_AUDIT_ARCH  0xc00000b7U /* AUDIT_ARCH_AARCH64 */
+#define PT_NR_EXECVE   221
+typedef arm_thread_state64_t pt_regs_ctx;
+#else
+#define PT_NREGS       27          /* struct user_regs_struct */
+#define PT_REG_PC      16
+#define PT_REG_SP      19
+#define PT_REG_RET     10          /* rax */
+#define PT_AUDIT_ARCH  0xc000003eU /* AUDIT_ARCH_X86_64 */
+#define PT_NR_EXECVE   59
+typedef x86_thread_state64_t pt_regs_ctx;
+#endif
 
 /* Linux request numbers (x86-64). */
 #define PTRACE_TRACEME      0
@@ -132,7 +126,7 @@ struct pt_stop {
     int32_t  sig;
     int32_t  status;
     uint64_t nr;
-    uint64_t regs[27];
+    uint64_t regs[PT_NREGS];
 };
 
 struct pt_cmd {
@@ -142,14 +136,14 @@ struct pt_cmd {
     uint32_t mode;
     uint64_t addr;
     uint64_t value;
-    uint64_t regs[27];
+    uint64_t regs[PT_NREGS];
 };
 
 struct pt_rpl {
     uint32_t magic;
     int32_t  err;
     uint64_t value;
-    uint64_t regs[27];
+    uint64_t regs[PT_NREGS];
 };
 
 /* ------------------------------------------------------------- per process */
@@ -160,7 +154,7 @@ static int g_pt_mode = M_CONT;       /* resume mode for syscall stops */
 static int g_pt_options;             /* TRACESYSGOOD etc. */
 static int g_pt_debug;
 static int g_pt_entry_stopped;   /* an entry stop was reported for the current syscall */
-static uint64_t g_pt_pending_regs[27];
+static uint64_t g_pt_pending_regs[PT_NREGS];
 static int g_pt_have_pending;
 static uint64_t g_pt_last_nr;     /* syscall number, entry -> exit */
 static int g_pt_exec_exit_pending; /* execve's entry stop was reported; the new
@@ -201,7 +195,30 @@ static char *pt_base(int pid, const char *ext, char *out, size_t n)
  * Linux's struct user_regs_struct, in order: the layout a guest debugger reads
  * with PTRACE_GETREGS.
  */
-static void regs_from_uc(const x86_thread_state64_t *r, uint64_t g[27], uint64_t fsbase)
+#ifdef __aarch64__
+/* Linux aarch64 struct user_pt_regs: x0..x30, sp, pc, pstate (34 * 8 = 272 bytes). */
+static void regs_from_uc(const arm_thread_state64_t *r, uint64_t g[PT_NREGS], uint64_t tp)
+{
+    (void)tp;
+    for (int i = 0; i < 29; i++) g[i] = r->__x[i];
+    g[29] = r->__fp;
+    g[30] = r->__lr;
+    g[31] = r->__sp;
+    g[32] = r->__pc;
+    g[33] = (uint64_t)r->__cpsr;
+}
+
+static void uc_from_regs(const uint64_t g[PT_NREGS], arm_thread_state64_t *r)
+{
+    for (int i = 0; i < 29; i++) r->__x[i] = g[i];
+    r->__fp   = g[29];
+    r->__lr   = g[30];
+    r->__sp   = g[31];
+    r->__pc   = g[32];
+    r->__cpsr = (uint32_t)g[33];
+}
+#else
+static void regs_from_uc(const x86_thread_state64_t *r, uint64_t g[PT_NREGS], uint64_t fsbase)
 {
     g[0]  = r->__r15;  g[1]  = r->__r14;  g[2]  = r->__r13;  g[3]  = r->__r12;
     g[4]  = r->__rbp;  g[5]  = r->__rbx;  g[6]  = r->__r11;  g[7]  = r->__r10;
@@ -212,7 +229,7 @@ static void regs_from_uc(const x86_thread_state64_t *r, uint64_t g[27], uint64_t
     g[24] = 0;         g[25] = 0;         g[26] = 0;
 }
 
-static void uc_from_regs(const uint64_t g[27], x86_thread_state64_t *r)
+static void uc_from_regs(const uint64_t g[PT_NREGS], x86_thread_state64_t *r)
 {
     r->__r15 = g[0];  r->__r14 = g[1];  r->__r13 = g[2];  r->__r12 = g[3];
     r->__rbp = g[4];  r->__rbx = g[5];  r->__r11 = g[6];  r->__r10 = g[7];
@@ -220,6 +237,7 @@ static void uc_from_regs(const uint64_t g[27], x86_thread_state64_t *r)
     r->__rdx = g[12]; r->__rsi = g[13]; r->__rdi = g[14];
     r->__rip = g[16]; r->__cs  = g[17]; r->__rflags = g[18]; r->__rsp = g[19];
 }
+#endif
 
 /* ------------------------------------------------------------ tracee side */
 
@@ -315,13 +333,13 @@ int ilx_ptrace_mode(void) { return g_pt_mode; }
    is no interrupted context yet); register updates are then dropped. */
 static long pt_serve(struct pt_stop *st, ucontext_t *uc)
 {
-    x86_thread_state64_t *r = uc ? &uc->uc_mcontext->__ss : NULL;
+    pt_regs_ctx *r = uc ? &uc->uc_mcontext->__ss : NULL;
 
     if (g_pt_debug)
-        fprintf(stderr, "[ptrace] stop pid=%d reason=%u sig=%d nr=%llu rip=%#llx rsp=%#llx\n",
+        fprintf(stderr, "[ptrace] stop pid=%d reason=%u sig=%d nr=%llu pc=%#llx sp=%#llx\n",
                 (int)ilx_raw0(ILX_CLASS_UNIX | 20), st->reason, st->sig,
                 (unsigned long long)st->nr,
-                (unsigned long long)st->regs[16], (unsigned long long)st->regs[19]);
+                (unsigned long long)st->regs[PT_REG_PC], (unsigned long long)st->regs[PT_REG_SP]);
     g_pt_resume_sig = 0;
     if (pt_write_full(g_pt_evt, st, sizeof *st) < 0) { g_pt_traced = 0; return 0; }
     /* Linux sends SIGCHLD to the tracer at every ptrace stop.  A tracer that
@@ -398,9 +416,9 @@ static long pt_serve(struct pt_stop *st, ucontext_t *uc)
                    step-over at an address it had seen several stops ago. */
                 memcpy(st->regs, c.regs, sizeof st->regs);
                 if (g_pt_debug)
-                    fprintf(stderr, "[ptrace] setregs rip=%#llx rsp=%#llx rax=%#llx\n",
-                            (unsigned long long)c.regs[16], (unsigned long long)c.regs[19],
-                            (unsigned long long)c.regs[10]);
+                    fprintf(stderr, "[ptrace] setregs pc=%#llx sp=%#llx ret=%#llx\n",
+                            (unsigned long long)c.regs[PT_REG_PC], (unsigned long long)c.regs[PT_REG_SP],
+                            (unsigned long long)c.regs[PT_REG_RET]);
             }
             { struct pt_rpl rp; memset(&rp, 0, sizeof rp); rp.magic = MX_RPL;
               pt_write_full(g_pt_evt, &rp, sizeof rp); }
@@ -411,19 +429,16 @@ static long pt_serve(struct pt_stop *st, ucontext_t *uc)
                     uc_from_regs(g_pt_pending_regs, r);
                     g_pt_have_pending = 0;
                 }
+#ifndef __aarch64__
                 if (c.mode == M_STEP) r->__rflags |= 0x100;      /* trap flag */
+#endif
                 if (c.sig > 0) {
-                    /* Remembered, not sent: Linux delivers the signal *at the
-                       stop point*, and a fault stop must deliver it
-                       synchronously (a kill would land wherever the process
-                       happens to be, and would be reported as a new stop). */
                     g_pt_resume_sig = (int)c.sig;
                 }
             }
             if (g_pt_debug && r)
-                fprintf(stderr, "[ptrace] resume pid=%d mode=%u rip=%#llx rflags=%#llx\n",
-                        (int)ilx_raw0(ILX_CLASS_UNIX | 20), c.mode,
-                        (unsigned long long)r->__rip, (unsigned long long)r->__rflags);
+                fprintf(stderr, "[ptrace] resume pid=%d mode=%u\n",
+                        (int)ilx_raw0(ILX_CLASS_UNIX | 20), c.mode);
             /* The resume mode matters even with no context to write back (the
                exec stop has none): the new image decides whether it still owes
                the tracer execve's syscall-exit stop from exactly this. */
@@ -451,7 +466,7 @@ static long pt_serve(struct pt_stop *st, ucontext_t *uc)
 long ilx_ptrace_stop(ucontext_t *uc, int reason, int sig, long status)
 {
     if (!g_pt_traced || g_pt_req < 0) return 0;
-    x86_thread_state64_t *r = &uc->uc_mcontext->__ss;
+    pt_regs_ctx *r = &uc->uc_mcontext->__ss;
 
     struct pt_stop st;
     memset(&st, 0, sizeof st);
@@ -459,6 +474,19 @@ long ilx_ptrace_stop(ucontext_t *uc, int reason, int sig, long status)
     st.reason = (uint32_t)reason;
     st.sig = sig;
     st.status = (int32_t)status;
+#ifdef __aarch64__
+    uint64_t tp = (uint64_t)(uintptr_t)ilx_thread_guest_tp(r->__sp);
+    if (!tp) tp = (uint64_t)(uintptr_t)ilx_guest_tp;
+    regs_from_uc(r, st.regs, tp);
+    if (reason == R_ENTRY) {
+        g_pt_entry_stopped = 1;
+        g_pt_last_nr = r->__x[8];
+        st.nr = r->__x[8];
+    } else {
+        g_pt_entry_stopped = 0;
+        st.nr = g_pt_last_nr;
+    }
+#else
     uint64_t fsbase = (uint64_t)(uintptr_t)ilx_thread_guest_tp(r->__rsp);
     if (!fsbase) fsbase = (uint64_t)(uintptr_t)ilx_guest_tp;
     regs_from_uc(r, st.regs, fsbase);
@@ -467,15 +495,12 @@ long ilx_ptrace_stop(ucontext_t *uc, int reason, int sig, long status)
         g_pt_last_nr = r->__rax;
         st.nr = r->__rax;
         st.regs[15] = r->__rax;            /* orig_rax */
-        if (g_pt_debug && st.nr == 59)
-            fprintf(stderr, "[ptrace] execve entry rdi=%#llx rsi=%#llx rdx=%#llx\n",
-                    (unsigned long long)st.regs[14], (unsigned long long)st.regs[13],
-                    (unsigned long long)st.regs[12]);
     } else {
         g_pt_entry_stopped = 0;            /* the exit stop completes the pair */
         st.nr = g_pt_last_nr;
         st.regs[15] = g_pt_last_nr;
     }
+#endif
     long rv = pt_serve(&st, uc);
     pt_deliver_resume_sig();
     return rv;
@@ -491,11 +516,16 @@ void ilx_ptrace_exec_stop(uint64_t entry, uint64_t sp)
     st.magic = MX_STOP;
     st.reason = R_EXEC;
     st.sig = 5 /* SIGTRAP */;
+#ifdef __aarch64__
+    st.regs[PT_REG_SP] = sp;
+    st.regs[PT_REG_PC] = entry;
+#else
     st.regs[16] = entry;      /* rip */
     st.regs[17] = 0x33;       /* cs  */
     st.regs[18] = 0x202;      /* rflags */
     st.regs[19] = sp;         /* rsp */
     st.regs[20] = 0x2b;       /* ss  */
+#endif
     pt_serve(&st, NULL);
     pt_deliver_resume_sig();
 }
@@ -600,21 +630,21 @@ int ilx_ptrace_fault_stop(ucontext_t *uc, int sig)
     st.magic = MX_STOP;
     st.reason = R_SIGNAL;
     st.sig = sig;
-    x86_thread_state64_t *r = &uc->uc_mcontext->__ss;
+    pt_regs_ctx *r = &uc->uc_mcontext->__ss;
+#ifdef __aarch64__
+    uint64_t tp = (uint64_t)(uintptr_t)ilx_thread_guest_tp(r->__sp);
+    if (!tp) tp = (uint64_t)(uintptr_t)ilx_guest_tp;
+    regs_from_uc(r, st.regs, tp);
+#else
     uint64_t fsbase = (uint64_t)(uintptr_t)ilx_thread_guest_tp(r->__rsp);
     if (!fsbase) fsbase = (uint64_t)(uintptr_t)ilx_guest_tp;
     regs_from_uc(r, st.regs, fsbase);
     st.regs[15] = 0;                  /* not inside a syscall */
+#endif
     pt_serve(&st, uc);
     return ilx_ptrace_take_resume_sig();
 }
 
-/* The syscall-exit stop of execve.  Linux's order at an exec is: the entry
-   stop, the PTRACE_EVENT_EXEC stop, and only then the syscall-exit stop.  The
-   new image has to report that last one before its own first syscall, or the
-   tracer reads the next entry stop as execve's return and every later
-   entry/exit pair is off by one.  There is no interrupted context here, so the
-   registers are the synthetic post-exec state the exec stop carried. */
 void ilx_ptrace_exec_exit_stop(uint64_t entry, uint64_t sp)
 {
     g_pt_exec_exit_pending = 0;
@@ -623,7 +653,13 @@ void ilx_ptrace_exec_exit_stop(uint64_t entry, uint64_t sp)
     memset(&st, 0, sizeof st);
     st.magic = MX_STOP;
     st.reason = R_EXIT;
-    st.nr = 59;                /* execve */
+    st.nr = PT_NR_EXECVE;
+#ifdef __aarch64__
+    st.regs[PT_REG_RET] = 0;
+    st.regs[8] = PT_NR_EXECVE;
+    st.regs[PT_REG_SP] = sp;
+    st.regs[PT_REG_PC] = entry;
+#else
     st.regs[10] = 0;           /* rax: the exec succeeded */
     st.regs[15] = 59;          /* orig_rax */
     st.regs[16] = entry;
@@ -631,6 +667,7 @@ void ilx_ptrace_exec_exit_stop(uint64_t entry, uint64_t sp)
     st.regs[18] = 0x202;
     st.regs[19] = sp;
     st.regs[20] = 0x2b;
+#endif
     pt_serve(&st, NULL);
     pt_deliver_resume_sig();
 }
@@ -754,7 +791,7 @@ static void pt_note_stop(int pid, const struct pt_stop *st)
     g_pt_children[slot].last.reason = st->reason;
     g_pt_children[slot].last.sig = st->sig;
     g_pt_children[slot].last.nr = st->nr;
-    g_pt_children[slot].last.rip = st->regs[16];
+    g_pt_children[slot].last.rip = st->regs[PT_REG_PC];
     g_pt_children[slot].last.status = st->status;
 }
 
@@ -769,16 +806,12 @@ static int pt_status_for(int pid, const struct pt_stop *st)
 {
     int opts = pt_slot_options(pid);
     int sig = st->sig;
-    /* TRACESYSGOOD marks *syscall* stops with 0x80, and only those.  A
-       single-step trap is a plain SIGTRAP; reporting it as 0x85 made gdb take
-       it for a syscall stop and mismatch every step after the first, which is
-       how `next` ended in a SIGSEGV at a stack address. */
     if (st->reason == R_ENTRY || st->reason == R_EXIT)
         sig = (opts & PTRACE_O_TRACESYSGOOD) ? 0x85 : 5;
     if (st->reason == R_EXEC && (opts & PTRACE_O_TRACEEXEC))
-        return SIGTRAP | (4 /*PTRACE_EVENT_EXEC*/ << 16) | 0x7f;
+        return (5 << 8) | (4 /*PTRACE_EVENT_EXEC*/ << 16) | 0x7f;
     if (st->reason == R_EVENT_EXIT && (opts & PTRACE_O_TRACEEXIT))
-        return SIGTRAP | (6 /*PTRACE_EVENT_EXIT*/ << 16) | 0x7f;
+        return (5 << 8) | (6 /*PTRACE_EVENT_EXIT*/ << 16) | 0x7f;
     return (sig << 8) | 0x7f;
 }
 
@@ -805,9 +838,18 @@ long ilx_ptrace_wait_any(int options, int *status, int *out_pid, int *real, int 
     *real = 0;
     *from_kernel = 0;
     int nohang = (options & 1) != 0;
+    int want_cont = (options & 8) != 0;
+    int want_stops = (options & (2 /*WUNTRACED*/ | 0x40000000 /*__WALL*/ | 0x80000000 /*__WCLONE*/)) != 0;
+    int want_wall  = (options & (0x40000000 /*__WALL*/ | 0x80000000 /*__WCLONE*/)) != 0;
+    long dw_opts = (long)options & ~0xe0000000L;
+    if (dw_opts & 8) dw_opts = (dw_opts & ~8L) | 0x10;
+
+    char dir[2048];
+    if (ilx_fs_path("/tmp", dir, sizeof dir) != 0) return -1;
+
+    int idle_iters = 0;
     for (;;) {
-        char dir[2048];
-        if (ilx_fs_path("/tmp", dir, sizeof dir) != 0) return -1;
+        int found_tracee = 0;
         DIR *d = opendir(dir);
         if (g_pt_debug) {
             static int shown;
@@ -834,6 +876,7 @@ long ilx_ptrace_wait_any(int options, int *status, int *out_pid, int *real, int 
                 }
                 continue;
             }
+            found_tracee = 1;
             char a[2048];
             if (!pt_base(pid, "evt", a, sizeof a)) continue;
             int fd = open(a, O_RDONLY | O_NONBLOCK);
@@ -860,20 +903,42 @@ long ilx_ptrace_wait_any(int options, int *status, int *out_pid, int *real, int 
             return pid;
         }
         closedir(d);
-        /* Any real exit among our children? (Mask Linux-only wait flags.) */
+        /* Any real exit among our children? */
         long w = ilx_raw4(ILX_CLASS_UNIX | 7, -1, (long)(uintptr_t)status,
-                          (options & ~0x60000000L) | 1 /*WNOHANG*/, 0);
+                          dw_opts | 1 /*WNOHANG*/, 0);
         if (g_pt_debug)
             fprintf(stderr, "[ptrace] raw wait(-1) = %ld status=%#x\n", w,
                     (unsigned)(status ? *status : 0));
-        if (w > 0) { *from_kernel = 1; *out_pid = (int)w; return w; }
-        /* No children at all: Linux's wait4(-1) answers ECHILD at once, and
-           strace's main loop is written around exactly that (it checks
-           `nprocs == 0 && wait_errno == ECHILD` and leaves).  Polling here
-           instead left a finished strace spinning forever. */
+        if (w > 0) {
+            int raw = status ? *status : 0;
+            int dsig = (raw & 0x7f) == 0x7f ? ((raw >> 8) & 0xff) : -1;
+            if ((!want_cont && dsig == 19) || dsig == 0) {
+                if (nohang) { *out_pid = 0; return 0; }
+                continue;
+            }
+            *from_kernel = 1; *out_pid = (int)w; return w;
+        }
         if (w == -10 /* ECHILD */) { *out_pid = -1; return -10; }
         if (w < 0 && w != -4 /* EINTR */) { *out_pid = -1; return w; }
         if (nohang) { *out_pid = 0; return 0; }
+
+        /* Fast zero-CPU path for ordinary waiters (dbus-run-session, startxfce4,
+           sh/bash, sshd) that have no ptrace tracees: block in the real Darwin
+           wait4(-1) kernel syscall instead of polling /tmp 2,000 times/sec! */
+        if (!found_tracee) {
+            if (!want_stops || (!want_wall && ++idle_iters >= 20)) {
+                *real = 1;
+                *out_pid = -1;
+                return -1;
+            }
+            if (want_wall && ++idle_iters > 20) {
+                struct timespec ts = { 0, 5000000 }; /* 5 ms backoff when no tracee yet */
+                nanosleep(&ts, NULL);
+                continue;
+            }
+        } else {
+            idle_iters = 0;
+        }
         struct timespec ts = { 0, 500000 };
         nanosleep(&ts, NULL);
     }
@@ -1081,7 +1146,7 @@ long ilx_ptrace(int request, int pid, void *addr, void *data)
         uint64_t off = (uint64_t)(uintptr_t)addr;
         if (off & 7) return -5;             /* Linux: unaligned -> EIO */
         if (off + 8 > 848 + 64) return -5;  /* sizeof(struct user) == 912 */
-        if (off >= 27 * 8) {
+        if (off >= PT_NREGS * 8) {
             /* The rest of struct user: the i387 image, the segment sizes,
                u_ar0/u_fpstate, u_comm, and u_debugreg[0..7] at 848.  There are
                no hardware debug registers here; answer zero and ignore writes.
@@ -1136,49 +1201,76 @@ long ilx_ptrace(int request, int pid, void *addr, void *data)
         unsigned char tmp[88];
         memset(tmp, 0, sizeof tmp);
         tmp[0] = (reason == R_ENTRY) ? 1 : (reason == R_EXIT) ? 2 : 0;
-        /* arch: AUDIT_ARCH_X86_64 */
-        *(uint32_t *)(tmp + 4) = 0xc000003e;
-        *(uint64_t *)(tmp + 8) = rp.regs[16];    /* instruction_pointer */
-        *(uint64_t *)(tmp + 16) = rp.regs[19];   /* stack_pointer */
+        *(uint32_t *)(tmp + 4) = PT_AUDIT_ARCH;
+        *(uint64_t *)(tmp + 8) = rp.regs[PT_REG_PC];
+        *(uint64_t *)(tmp + 16) = rp.regs[PT_REG_SP];
         if (reason == R_ENTRY) {
             *(uint64_t *)(tmp + 24) = nr;
-            /* Linux syscall order: rdi, rsi, rdx, r10, r8, r9.
-               regs[] holds r10 at 7, r9 at 8 and r8 at 9 (user_regs_struct
-               order), so the last two are *swapped* here.  strace's startup
-               self-test checks all six arguments, and feeding it r9 where it
-               expects r8 made every argument check fail. */
+#ifdef __aarch64__
+            for (int i = 0; i < 6; i++)
+                *(uint64_t *)(tmp + 32 + i * 8) = rp.regs[i];
+#else
             for (int i = 0; i < 6; i++)
                 *(uint64_t *)(tmp + 32 + i * 8) =
                     rp.regs[i == 0 ? 14 : i == 1 ? 13 : i == 2 ? 12 :
                             i == 3 ? 7 : i == 4 ? 9 : 8];
+#endif
         } else {
-            *(int64_t *)(tmp + 24) = (int64_t)rp.regs[10];    /* rval */
-            tmp[32] = (rp.regs[10] > (uint64_t)-4096 && (int64_t)rp.regs[10] < 0) ? 1 : 0;
+            *(int64_t *)(tmp + 24) = (int64_t)rp.regs[PT_REG_RET];
+            tmp[32] = (rp.regs[PT_REG_RET] > (uint64_t)-4096 &&
+                       (int64_t)rp.regs[PT_REG_RET] < 0) ? 1 : 0;
         }
         if (len > sizeof tmp) len = sizeof tmp;
         if (o && len) memcpy(o, tmp, len);
-        if (g_pt_debug)
-            fprintf(stderr, "[ptrace] gsi pid=%d reason=%u nr=%u a0=%#llx a1=%#llx len=%u\n",
-                    pid, reason, nr,
-                    (unsigned long long)rp.regs[14], (unsigned long long)rp.regs[13],
-                    (unsigned)len);
         return (long)len;
     }
     case PTRACE_GETREGSET:
     case PTRACE_SETREGSET: {
-        /* addr = NT_PRSTATUS (1) or NT_FPREGSET (2); data = struct iovec */
         struct { void *base; size_t len; } *iov = data;
         if (!iov) return -14;
-        if (g_pt_debug)
-            fprintf(stderr, "[ptrace] %s addr=%#lx len=%zu\n",
-                    request == PTRACE_GETREGSET ? "GETREGSET" : "SETREGSET",
-                    (unsigned long)(uintptr_t)addr, iov->len);
+#ifdef __aarch64__
+        if ((uintptr_t)addr == 0x404 /* NT_ARM_SYSTEM_CALL */) {
+            int req, evt;
+            if (pt_child_open(pid, &req, &evt) != 0) return -3;
+            struct pt_cmd c;
+            memset(&c, 0, sizeof c);
+            c.op = C_GETREG; c.magic = MX_CMD;
+            if (pt_write_full(req, &c, sizeof c) < 0) return -5;
+            struct pt_rpl rp;
+            if (pt_reply(evt, &rp) < 0) return -5;
+            if (request == PTRACE_GETREGSET && iov->base && iov->len >= 4) {
+                int32_t sc = (int32_t)rp.regs[8];
+                memcpy(iov->base, &sc, 4);
+                iov->len = 4;
+            } else if (request == PTRACE_SETREGSET && iov->base && iov->len >= 4) {
+                int32_t sc = 0;
+                memcpy(&sc, iov->base, 4);
+                rp.regs[8] = (uint64_t)(int64_t)sc;
+                struct pt_cmd scmd;
+                memset(&scmd, 0, sizeof scmd);
+                scmd.op = C_SETREG; scmd.magic = MX_CMD;
+                memcpy(scmd.regs, rp.regs, sizeof scmd.regs);
+                if (pt_write_full(req, &scmd, sizeof scmd) < 0) return -5;
+                struct pt_rpl r2;
+                if (pt_reply(evt, &r2) < 0) return -5;
+            }
+            return 0;
+        }
+        if ((uintptr_t)addr == 0x401 /* NT_ARM_TLS */) {
+            if (request == PTRACE_GETREGSET && iov->base && iov->len >= 8) {
+                memset(iov->base, 0, 8);
+                iov->len = 8;
+            }
+            return 0;
+        }
+        if ((uintptr_t)addr == 2 /* NT_FPREGSET: user_fpsimd_state = 528 bytes */) {
+            size_t n = iov->len < 528 ? iov->len : 528;
+            if (request == PTRACE_GETREGSET && iov->base) memset(iov->base, 0, n);
+            iov->len = n;
+            return 0;
+        }
+#else
         if ((uintptr_t)addr == 0x202 /* NT_X86_XSTATE */) {
-            /* The xsave area.  There is no extended state to give; a zeroed
-               image says so.  Treating this as NT_PRSTATUS (as the first
-               version did) copied an xsave header over the general registers:
-               gdb's breakpoint step-over resumed at a value that came out of
-               an XMM register and the inferior died in libc. */
             if (request == PTRACE_GETREGSET && iov->base) {
                 size_t n = iov->len < 576 ? iov->len : 576;
                 memset(iov->base, 0, n);
@@ -1186,7 +1278,7 @@ long ilx_ptrace(int request, int pid, void *addr, void *data)
             if (iov->len < 576) iov->len = 576;
             return 0;
         }
-        if ((uintptr_t)addr == 2) {                  /* FP regs: a flat image */
+        if ((uintptr_t)addr == 2) {
             size_t n = iov->len < 512 ? iov->len : 512;
             if (request == PTRACE_GETREGSET && iov->base) {
                 memset(iov->base, 0, n);
@@ -1197,6 +1289,7 @@ long ilx_ptrace(int request, int pid, void *addr, void *data)
             iov->len = 512;
             return 0;
         }
+#endif
         if ((uintptr_t)addr != 1) return -5;    /* only NT_PRSTATUS below */
         struct pt_cmd c;
         memset(&c, 0, sizeof c);
@@ -1257,11 +1350,13 @@ long ilx_ptrace(int request, int pid, void *addr, void *data)
                 code = 2 /* TRAP_TRACE */;
                 addr = l->rip;
             } else if (l->reason == R_SIGNAL && l->sig == 5) {
-                /* x86 Linux reports a user int3 as SIGTRAP with si_code
-                   SI_KERNEL (0x80), not TRAP_BRKPT -- see linux-ptrace.h,
-                   where GDB_ARCH_IS_TRAP_BRKPT is `== SI_KERNEL` for x86. */
+#ifdef __aarch64__
+                code = 1 /* TRAP_BRKPT */;
+                addr = l->rip;
+#else
                 code = 0x80 /* SI_KERNEL */;
                 addr = l->rip ? l->rip - 1 : 0;   /* Darwin rip is after int3 */
+#endif
             } else if (l->reason == R_SIGNAL && l->sig > 0) {
                 signo = l->sig;
             }
@@ -1282,5 +1377,3 @@ long ilx_ptrace(int request, int pid, void *addr, void *data)
         return -ILX_ENOSYS;
     }
 }
-
-#endif /* !__aarch64__ */

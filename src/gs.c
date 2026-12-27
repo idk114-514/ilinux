@@ -25,9 +25,6 @@
 
 #define ILX_MACHDEP_thread_fast_set_cthread_self64 3
 
-/* set by raw.S on every kernel call: Darwin reports errors with the carry flag */
-unsigned char ilx_rawcall_cf;
-
 static uint64_t g_host_tcb;     /* this thread's Darwin TCB (gs base) */
 
 /*

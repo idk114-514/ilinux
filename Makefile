@@ -31,12 +31,16 @@ endif
 
 # Optional pluggable host hardware / I/O modules (toggleable for macOS vs iOS):
 #   ILX_MOD_AMX=1   Accelerate.framework (Apple AMX / SME BLAS & vDSP)
-#   ILX_MOD_GPU=1   Metal.framework (Apple GPU compute & device info)
+#   ILX_MOD_GPU=1   Metal.framework + MoltenVK Vulkan ICD thunk
+#   ILX_MOD_GLES=1  Native OpenGLES (iOS) / CGL OpenGL (macOS) hardware bridge
+#   ILX_MOD_AUDIO=1 Native AudioToolbox (AudioQueue) OSS /dev/dsp + /dev/mixer
 #   ILX_MOD_USB=1   USB-Serial (/dev/ttyUSB*, DTR/RTS, IOSSIOSPEED) & libusb
 # Example iOS-style build without USB:  make ILX_MOD_USB=0
-ILX_MOD_AMX ?= 1
-ILX_MOD_GPU ?= 1
-ILX_MOD_USB ?= 1
+ILX_MOD_AMX   ?= $(if $(filter arm64,$(UNAME_M)),1,0)
+ILX_MOD_GPU   ?= $(if $(filter arm64,$(UNAME_M)),1,0)
+ILX_MOD_GLES  ?= $(if $(filter arm64,$(UNAME_M)),1,0)
+ILX_MOD_AUDIO ?= 1
+ILX_MOD_USB   ?= 1
 
 MOD_SRC :=
 ifeq ($(ILX_MOD_AMX),1)
@@ -47,6 +51,14 @@ ifeq ($(ILX_MOD_GPU),1)
 CFLAGS  += -DILX_MOD_GPU=1
 MOD_SRC += src/mod_gpu.c
 endif
+ifeq ($(ILX_MOD_GLES),1)
+CFLAGS  += -DILX_MOD_GLES=1
+MOD_SRC += src/mod_gles.c
+endif
+ifeq ($(ILX_MOD_AUDIO),1)
+CFLAGS  += -DILX_MOD_AUDIO=1
+MOD_SRC += src/mod_audio.c
+endif
 ifeq ($(ILX_MOD_USB),1)
 CFLAGS  += -DILX_MOD_USB=1
 MOD_SRC += src/mod_usb.c
@@ -56,7 +68,7 @@ SRC    := src/main.c src/loader.c src/trap.c src/gs.c src/fs.c src/sig.c src/tty
           src/event.c src/net.c src/proc.c src/thread.c src/epoll.c src/dis.c \
           src/inotify.c src/timerfd.c src/signalfd.c src/posixtimer.c src/ptrace.c \
           src/shm.c src/vdso.c src/hostcall.c $(MOD_SRC) $(ARCH_SRC) src/raw.S
-HDR    := src/ilx.h src/hostcall.h
+HDR    := src/ilx.h src/hostcall.h src/ios_compat.h
 
 all: build/ilinux
 

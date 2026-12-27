@@ -11,6 +11,37 @@
 
 #include <string.h>
 #include <stdio.h>
+#include <pthread.h>
+
+#if defined(__aarch64__) && (defined(ILX_MOD_GPU) || defined(ILX_MOD_GLES))
+#define ILX_HC_THUNK_MAX 1536
+void *ilx_vk_targets[ILX_HC_THUNK_MAX];
+extern unsigned char ilx_vk_stub_base[];
+static int g_hc_ntargets;
+static pthread_mutex_t g_hc_thunk_lock = PTHREAD_MUTEX_INITIALIZER;
+
+void *ilx_hc_wrap_fn(void *host_fn)
+{
+    if (!host_fn) return NULL;
+    pthread_mutex_lock(&g_hc_thunk_lock);
+    for (int i = 0; i < g_hc_ntargets; i++) {
+        if (ilx_vk_targets[i] == host_fn) {
+            pthread_mutex_unlock(&g_hc_thunk_lock);
+            return &ilx_vk_stub_base[(size_t)i * 8];
+        }
+    }
+    if (g_hc_ntargets >= ILX_HC_THUNK_MAX) {
+        pthread_mutex_unlock(&g_hc_thunk_lock);
+        return NULL;
+    }
+    int slot = g_hc_ntargets++;
+    ilx_vk_targets[slot] = host_fn;
+    pthread_mutex_unlock(&g_hc_thunk_lock);
+    return &ilx_vk_stub_base[(size_t)slot * 8];
+}
+#elif defined(__aarch64__)
+void *ilx_hc_wrap_fn(void *host_fn) { (void)host_fn; return NULL; }
+#endif
 
 typedef struct {
     int           active;
@@ -74,6 +105,12 @@ void ilx_hostcall_init(void)
 #endif
 #ifdef ILX_MOD_USB
     ilx_mod_usb_init();
+#endif
+#ifdef ILX_MOD_GLES
+    ilx_mod_gles_init();
+#endif
+#ifdef ILX_MOD_AUDIO
+    ilx_mod_audio_init();
 #endif
 }
 

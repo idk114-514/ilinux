@@ -16,6 +16,7 @@
  *      synthetic shmids >= ILX_SHM_EMU_BASE so Linux-to-Linux SHM (such as
  *      Xvnc + desktop apps) never hits macOS's 4 MB / 32-segment wall.
  */
+#include "ios_compat.h"
 #include "ilx.h"
 
 #include <sys/types.h>
@@ -78,13 +79,36 @@ static struct {
     size_t len;
     int    shmid;
     int    emulated;
+    int    rmid_pending;
 } g_att[ILX_SHM_MAX_ATT];
 static pthread_mutex_t g_shm_lock = PTHREAD_MUTEX_INITIALIZER;
 static unsigned g_priv_seq;
 static int g_darwin_shm_ok = -1;   /* -1 = untested, 1 = usable, 0 = blocked */
+static int g_shm_atexit_registered = 0;
+
+static void shm_emu_path(int shmid, char *out, size_t n);
+
+static void shm_atexit_cleanup(void)
+{
+    for (int i = 0; i < ILX_SHM_MAX_ATT; i++) {
+        if (g_att[i].addr && g_att[i].emulated && g_att[i].rmid_pending) {
+            char path[1200];
+            shm_emu_path(g_att[i].shmid, path, sizeof path);
+            unlink(path);
+            g_att[i].rmid_pending = 0;
+        }
+    }
+}
 
 static int darwin_shm_usable(void)
 {
+#ifdef ILX_IOS
+    /* iOS XNU compiles out CONFIG_SYSV_SHM: invoking Darwin shmget() delivers
+       SIGSYS ("Bad system call") immediately! Always use our file-backed
+       mmap(MAP_SHARED) emulator on iOS so X11 MIT-SHM / glxgears / GTK work. */
+    return 0;
+#else
+    if (getenv("ILX_SHM_EMU")) return 0;
     if (g_darwin_shm_ok >= 0) return g_darwin_shm_ok;
     int id = shmget(IPC_PRIVATE, 4096, IPC_CREAT | 0600);
     if (id < 0 || id >= ILX_SHM_EMU_BASE) { g_darwin_shm_ok = 0; return 0; }
@@ -98,13 +122,25 @@ static int darwin_shm_usable(void)
     shmctl(id, IPC_RMID, NULL);
     g_darwin_shm_ok = 1;
     return 1;
+#endif
 }
 
 static void shm_dir(char *out, size_t n)
 {
+#ifdef ILX_IOS
+    /* Put SysV SHM backing files inside <rootfs>/tmp/ilx-sysvshm so Xvfb and
+       all guest clients share the exact same directory regardless of TMPDIR. */
+    const char *root = ilx_fs_root();
+    if (root && root[0]) {
+        snprintf(out, n, "%s/tmp/ilx-sysvshm", root);
+    } else {
+        snprintf(out, n, "/tmp/ilx-sysvshm");
+    }
+#else
     const char *tmp = getenv("TMPDIR");
     if (!tmp || !tmp[0]) tmp = "/tmp";
     snprintf(out, n, "%s/ilx-sysvshm", tmp);
+#endif
     mkdir(out, 01777);
     chmod(out, 01777);
 }
@@ -133,19 +169,38 @@ static int shm_alloc_priv_id(void)
 static void att_record(void *addr, size_t len, int shmid, int emulated)
 {
     pthread_mutex_lock(&g_shm_lock);
+    if (emulated && !g_shm_atexit_registered) {
+        g_shm_atexit_registered = 1;
+        atexit(shm_atexit_cleanup);
+    }
     for (int i = 0; i < ILX_SHM_MAX_ATT; i++) {
         if (!g_att[i].addr) {
             g_att[i].addr = addr;
             g_att[i].len = len;
             g_att[i].shmid = shmid;
             g_att[i].emulated = emulated;
+            g_att[i].rmid_pending = 0;
             break;
         }
     }
     pthread_mutex_unlock(&g_shm_lock);
 }
 
-static int att_take(const void *addr, size_t *len_out, int *emu_out)
+static int att_mark_rmid(int shmid)
+{
+    int marked = 0;
+    pthread_mutex_lock(&g_shm_lock);
+    for (int i = 0; i < ILX_SHM_MAX_ATT; i++) {
+        if (g_att[i].addr && g_att[i].emulated && g_att[i].shmid == shmid) {
+            g_att[i].rmid_pending = 1;
+            marked = 1;
+        }
+    }
+    pthread_mutex_unlock(&g_shm_lock);
+    return marked;
+}
+
+static int att_take(const void *addr, size_t *len_out, int *emu_out, int *shmid_out, int *rmid_out)
 {
     int found = 0;
     pthread_mutex_lock(&g_shm_lock);
@@ -153,10 +208,13 @@ static int att_take(const void *addr, size_t *len_out, int *emu_out)
         if (g_att[i].addr == addr) {
             *len_out = g_att[i].len;
             *emu_out = g_att[i].emulated;
+            *shmid_out = g_att[i].shmid;
+            *rmid_out = g_att[i].rmid_pending;
             g_att[i].addr = NULL;
             g_att[i].len = 0;
             g_att[i].shmid = 0;
             g_att[i].emulated = 0;
+            g_att[i].rmid_pending = 0;
             found = 1;
             break;
         }
@@ -178,8 +236,9 @@ static long shm_emu_get(int key, size_t size, int flags)
     int mode = flags & 0777;
     if (!mode) mode = 0600;
 
-    int fd = open(path, oflags, mode);
+    int fd = open(path, oflags, 0666);
     if (fd < 0) return -(long)errno;
+    fchmod(fd, (mode_t)(mode | 0600));
 
     struct stat st;
     if (fstat(fd, &st) != 0) {
@@ -259,6 +318,9 @@ long ilx_shmat(int shmid, const void *shmaddr, int shmflg)
         return (long)(uintptr_t)p;
     }
 
+#ifdef ILX_IOS
+    return -ILX_EINVAL;
+#else
     int dwflg = shmflg & (SHM_RDONLY | SHM_RND);
     void *p = shmat(shmid, shmaddr, dwflg);
     if (p == (void *)-1) return -(long)errno;
@@ -272,24 +334,40 @@ long ilx_shmat(int shmid, const void *shmaddr, int shmflg)
                  (uint64_t)(uintptr_t)p + (uint64_t)sz,
                  (dwflg & SHM_RDONLY) ? 1 : 3, 0, "/SYSV");
     return (long)(uintptr_t)p;
+#endif
 }
 
 long ilx_shmdt(const void *shmaddr)
 {
     size_t len = 0;
-    int emu = 0;
-    int known = att_take(shmaddr, &len, &emu);
+    int emu = 0, shmid = 0, rmid = 0;
+    int known = att_take(shmaddr, &len, &emu, &shmid, &rmid);
     if (known && emu) {
         ilx_maps_remove((uint64_t)(uintptr_t)shmaddr,
                         (uint64_t)(uintptr_t)shmaddr + (uint64_t)len);
+        if (rmid) {
+            /* Deferred Linux IPC_RMID cleanup: unlink now that creator detaches
+               (any peer like Xvnc/Xvfb that already mmapped keeps its inode). */
+            char path[1200];
+            shm_emu_path(shmid, path, sizeof path);
+            unlink(path);
+        }
+#ifdef ILX_IOS
+        return ilx_ios_munmap((uint64_t)(uintptr_t)shmaddr, len) == 0 ? 0 : -(long)errno;
+#else
         return munmap((void *)(uintptr_t)shmaddr, len) == 0 ? 0 : -(long)errno;
+#endif
     }
+#ifdef ILX_IOS
+    return -ILX_EINVAL;
+#else
     int r = shmdt(shmaddr);
     if (r == 0 && known && len) {
         ilx_maps_remove((uint64_t)(uintptr_t)shmaddr,
                         (uint64_t)(uintptr_t)shmaddr + (uint64_t)len);
     }
     return r == 0 ? 0 : -(long)errno;
+#endif
 }
 
 long ilx_shmctl(int shmid, int cmd, void *buf)
@@ -316,6 +394,13 @@ long ilx_shmctl(int shmid, int cmd, void *buf)
         char path[1200];
         shm_emu_path(shmid, path, sizeof path);
         if (c == IPC_RMID) {
+            /* Linux semantics (relied on by Cairo/GTK3/Qt MIT-SHM!):
+               shmget -> shmat -> shmctl(IPC_RMID) -> XShmAttach(shmid).
+               While this process still has the segment attached, defer unlink()
+               until shmdt() or process exit so Xvnc/Xvfb can still IPC_STAT and
+               shmat(shmid) on it! */
+            if (att_mark_rmid(shmid))
+                return 0;
             return unlink(path) == 0 ? 0 : -(long)errno;
         }
         if (c == IPC_STAT || c == 13 /* SHM_STAT */) {
@@ -344,6 +429,9 @@ long ilx_shmctl(int shmid, int cmd, void *buf)
         return -ILX_EINVAL;
     }
 
+#ifdef ILX_IOS
+    return -ILX_EINVAL;
+#else
     if (c == IPC_RMID)
         return shmctl(shmid, IPC_RMID, NULL) == 0 ? 0 : -(long)errno;
 
@@ -382,4 +470,5 @@ long ilx_shmctl(int shmid, int cmd, void *buf)
     }
 
     return -ILX_EINVAL;
+#endif
 }

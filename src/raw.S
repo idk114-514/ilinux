@@ -8,13 +8,16 @@
     .p2align 2
 
 /*
- * long ilx_rawcall(long nr, const long args[6]);
+ * long ilx_rawcall(long nr, const long args[6], int *cf_out);
  *   x0 = Darwin BSD syscall number (passed in x16)
  *   x1 = pointer to args[0..5]
+ *   x2 = optional pointer to store carry flag (0/1) — thread-safe, zero globals!
  *   Carry flag (C=1) indicates error with errno in x0.
  */
     .globl _ilx_rawcall
 _ilx_rawcall:
+    stp     x19, x30, [sp, #-16]!
+    mov     x19, x2
     mov     x16, x0
     mov     x9, x1
     ldp     x0, x1, [x9, #0]
@@ -22,8 +25,10 @@ _ilx_rawcall:
     ldp     x4, x5, [x9, #32]
     svc     #0x80
     cset    w9, cs
-    adrp    x10, _ilx_rawcall_cf@PAGE
-    strb    w9, [x10, _ilx_rawcall_cf@PAGEOFF]
+    cbz     x19, 1f
+    str     w9, [x19]
+1:
+    ldp     x19, x30, [sp], #16
     ret
 
 /*
@@ -326,23 +331,23 @@ _ilx_hostcall_trampoline:
     ldp     x29, x30, [sp], #160
     ret
 
-#ifdef ILX_MOD_GPU
+#if defined(ILX_MOD_GPU) || defined(ILX_MOD_GLES)
 /*
- * Universal ARM64 -> ARM64 Vulkan host-function thunk table (1024 x 8B = 8 KB).
+ * Universal ARM64 -> ARM64 host-function thunk table (1536 x 8B = 12 KB),
+ * shared by Vulkan (MoltenVK) and native OpenGL ES (OpenGLES.framework).
  *
- * Each Vulkan function pointer returned by vk_icdGetInstanceProcAddr /
- * vkGetDeviceProcAddr is mapped to a unique 8-byte stub below.  When Linux
- * guest code invokes the stub, _ilx_vk_thunk_common preserves ALL AAPCS64
- * arguments (x0..x7, q0..q7, and up to 8 stack overflow words), switches
- * tpidrro_el0 -> Darwin TCB and sp -> Darwin pthread stack, invokes the
- * native MoltenVK / KosmicKrisp function directly via BLR, and restores guest
- * state on return.  Requires zero MAP_JIT and works across Vulkan 1.0 - 1.4.
+ * Each host function pointer is mapped to a unique 8-byte stub below.  When
+ * Linux guest code invokes the stub, _ilx_vk_thunk_common preserves ALL
+ * AAPCS64 arguments (x0..x7, q0..q7, and up to 8 stack overflow words),
+ * switches tpidrro_el0 -> Darwin TCB and sp -> Darwin pthread stack, invokes
+ * the native Darwin function directly via BLR, and restores guest state on
+ * return.  Requires zero MAP_JIT.
  */
     .p2align 4
     .globl _ilx_vk_stub_base
 _ilx_vk_stub_base:
     .set _vk_i, 0
-    .rept 1024
+    .rept 1536
     movz    w17, #_vk_i
     b       _ilx_vk_thunk_common
     .set _vk_i, _vk_i + 1
@@ -435,7 +440,7 @@ _ilx_vk_thunk_common:
     ldp     x29, x30, [sp, #0]
     add     sp, sp, #320
     ret
-#endif /* ILX_MOD_GPU */
+#endif /* ILX_MOD_GPU || ILX_MOD_GLES */
 
 #else /* __x86_64__ */
 
@@ -443,6 +448,7 @@ _ilx_vk_thunk_common:
     .globl _ilx_rawcall
 _ilx_rawcall:
     pushq   %rbx
+    pushq   %rdx                    /* save cf_out pointer (thread-safe!) */
     movq    %rdi, %rax              /* syscall number                    */
     movq    0(%rsi), %rdi           /* arg 1                             */
     movq    8(%rsi), %rbx           /* arg 2 -- park it, rsi is busy      */
@@ -452,7 +458,13 @@ _ilx_rawcall:
     movq    40(%rsi), %r9           /* arg 6                             */
     movq    %rbx, %rsi              /* arg 2 into place                  */
     syscall
-    setc    _ilx_rawcall_cf(%rip)
+    setc    %dl
+    movzbl  %dl, %edx
+    popq    %rcx
+    testq   %rcx, %rcx
+    jz      1f
+    movl    %edx, (%rcx)
+1:
     popq    %rbx
     ret
 

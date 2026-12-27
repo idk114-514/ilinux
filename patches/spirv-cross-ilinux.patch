@@ -1,0 +1,107 @@
+diff --git a/spirv_glsl.hpp b/spirv_glsl.hpp
+index 5803b58f..89e9aa7f 100644
+--- a/spirv_glsl.hpp
++++ b/spirv_glsl.hpp
+@@ -784,8 +784,9 @@ protected:
+ 	                        bool suppress_usage_tracking = false);
+ 	void emit_transposed_op(uint32_t result_type, uint32_t result_id, const std::string &rhs, bool forward_rhs);
+ 
+-	void access_chain_internal_append_index(std::string &expr, uint32_t base, const SPIRType *type,
+-	                                        AccessChainFlags flags, bool &access_chain_is_arrayed, uint32_t index);
++	virtual void access_chain_internal_append_index(std::string &expr, uint32_t base, const SPIRType *type,
++	                                                AccessChainFlags flags, bool &access_chain_is_arrayed,
++	                                                uint32_t index);
+ 
+ 	std::string access_chain_internal(uint32_t base, const uint32_t *indices, uint32_t count, AccessChainFlags flags,
+ 	                                  AccessChainMeta *meta, const SPIRType *untyped_data_type);
+diff --git a/spirv_msl.cpp b/spirv_msl.cpp
+index 21232ee8..fc96e67c 100644
+--- a/spirv_msl.cpp
++++ b/spirv_msl.cpp
+@@ -4212,13 +4212,16 @@ uint32_t CompilerMSL::add_interface_block(StorageClass storage, bool patch)
+ 
+ 	InterfaceBlockMeta meta;
+ 
+-	// Varying interfaces between stages which use "user()" attribute can be dealt with
+-	// without explicit packing and unpacking of components. For any variables which link against the runtime
+-	// in some way (vertex attributes, fragment output, etc), we'll need to deal with it somehow.
++	// Always pack split DecorationComponent variables into a single vector per Location for
++	// vertex/fragment stage I/O (including VS outputs and FS inputs). Otherwise, when one stage
++	// splits a location into Component=0..N scalars (e.g. Mesa Zink NIR) and the other stage
++	// declares a packed vector at the same Location, MSL [[user(locnN)]] / [[user(locnN_1)]]
++	// fails pipeline linkage in Metal.
+ 	bool pack_components =
+ 	    (storage == StorageClassInput && get_execution_model() == ExecutionModelVertex) ||
+-	    (storage == StorageClassOutput && get_execution_model() == ExecutionModelFragment) ||
+-	    (storage == StorageClassOutput && get_execution_model() == ExecutionModelVertex && capture_output_to_buffer);
++	    (storage == StorageClassOutput && get_execution_model() == ExecutionModelVertex) ||
++	    (storage == StorageClassInput && get_execution_model() == ExecutionModelFragment) ||
++	    (storage == StorageClassOutput && get_execution_model() == ExecutionModelFragment);
+ 
+ 	ir.for_each_typed_id<SPIRVariable>([&](uint32_t var_id, SPIRVariable &var) {
+ 		if (var.storage != storage)
+@@ -5860,6 +5863,11 @@ void CompilerMSL::emit_header()
+ 
+ 	statement("");
+ 	statement("using namespace metal;");
++	if (msl_options.is_ios() && !msl_options.supports_msl_version(3, 1))
++	{
++		statement("");
++		statement("inline uint spvSafeIndex(uint idx, uint bound) { return idx < bound ? idx : 0u; }");
++	}
+ 	statement("");
+ 
+ 	for (auto &td : typedef_lines)
+@@ -9445,6 +9453,38 @@ bool CompilerMSL::prepare_access_chain_for_scalar_access(std::string &expr, cons
+ 		return false;
+ }
+ 
++void CompilerMSL::access_chain_internal_append_index(std::string &expr, uint32_t base, const SPIRType *type,
++                                                     AccessChainFlags flags, bool &access_chain_is_arrayed,
++                                                     uint32_t index)
++{
++	bool index_is_literal = (flags & ACCESS_CHAIN_INDEX_IS_LITERAL_BIT) != 0;
++	bool ptr_chain = (flags & ACCESS_CHAIN_PTR_CHAIN_BIT) != 0;
++
++	// On iOS 15/16 (MSL 2.4/3.0), Apple's AGX compiler speculatively hoists buffer
++	// loads out of guarded `if (0 < idx)` branches (even for `const device` and
++	// `constant`), turning wrapped negative indices (e.g. Blender overlay_grid
++	// `uint((0 << 4) - 16) >> 2` = 0x3FFFFFFC) into +4 GB GPU PageFaults.
++	// Clamping dynamic indices on statically-sized arrays to `idx < N ? idx : 0u`
++	// guarantees speculative loads stay at offset 0 (always valid) with 0 semantic change.
++	if (msl_options.is_ios() && !msl_options.supports_msl_version(3, 1) &&
++	    !index_is_literal && !ptr_chain && type && !type->array.empty() &&
++	    type->array_size_literal.back() && type->array.back() > 0 &&
++	    !maybe_get<SPIRConstant>(index))
++	{
++		bool register_expression_read = (flags & ACCESS_CHAIN_SKIP_REGISTER_EXPRESSION_READ_BIT) == 0;
++		string idx_expr = to_unpacked_expression(index, register_expression_read);
++		uint32_t arr_len = type->array.back();
++		expr += "[spvSafeIndex(uint(";
++		expr += idx_expr;
++		expr += "), ";
++		expr += convert_to_string(arr_len);
++		expr += "u)]";
++		return;
++	}
++
++	CompilerGLSL::access_chain_internal_append_index(expr, base, type, flags, access_chain_is_arrayed, index);
++}
++
+ bool CompilerMSL::access_chain_needs_stage_io_builtin_translation(uint32_t base)
+ {
+ 	auto *var = maybe_get_backing_variable(base);
+diff --git a/spirv_msl.hpp b/spirv_msl.hpp
+index 913cb740..a427eb30 100644
+--- a/spirv_msl.hpp
++++ b/spirv_msl.hpp
+@@ -1237,6 +1237,9 @@ protected:
+ 	void analyze_sampled_image_usage();
+ 	void analyze_workgroup_variables();
+ 
++	void access_chain_internal_append_index(std::string &expr, uint32_t base, const SPIRType *type,
++	                                        AccessChainFlags flags, bool &access_chain_is_arrayed,
++	                                        uint32_t index) override;
+ 	bool access_chain_needs_stage_io_builtin_translation(uint32_t base) override;
+ 	bool prepare_access_chain_for_scalar_access(std::string &expr, const SPIRType &type, StorageClass storage,
+ 	                                            bool &is_packed) override;

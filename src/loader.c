@@ -19,7 +19,7 @@
 #include <mach-o/loader.h>
 #include <mach-o/getsect.h>
 #include <mach/mach.h>
-#include <mach/mach_vm.h>
+#include "ios_compat.h"
 
 int ilx_verbose = 0;
 
@@ -30,6 +30,19 @@ int ilx_verbose = 0;
 /* Linux picks 0x555555554000 for PIE images and 0x400000 for non-PIE.  The low
    4 GB is not mappable on macOS (kernel policy), so non-PIE is a hard error and
    PIE gets the address Linux itself would have used. */
+#ifdef ILX_IOS
+/* iOS caps the user vm_map below 0x1000000000 (64 GB): mach_vm_allocate above
+   that fails with KERN_INVALID_ADDRESS (and mmap(MAP_FIXED) there even kills
+   the process). The macOS layout is out of reach, so the Guest lives in the
+   16..64 GB window:
+     0x400000000 PIE images, 0x480000000 interpreter, 0x500000000 brk/mmap,
+     stack top 0xff0000000. */
+#define ILX_PIE_BASE    0x400000000ULL
+#define ILX_LOW_LIMIT   0x100000000ULL
+#define ILX_INTERP_BASE 0x480000000ULL
+#define ILX_STACK_TOP   0xf00000000ULL
+#define ILX_STACK_SIZE  (8ULL << 20)
+#else
 #define ILX_PIE_BASE  0x555555554000ULL
 #define ILX_LOW_LIMIT 0x100000000ULL
 
@@ -38,6 +51,7 @@ int ilx_verbose = 0;
 #define ILX_INTERP_BASE 0x7f0000000000ULL   /* where ld-linux goes */
 #define ILX_STACK_TOP  0x7ffe00000000ULL
 #define ILX_STACK_SIZE (8ULL << 20)
+#endif
 
 /*
  * Reserve the guest's span before Darwin can put anything of *ours* in it.
@@ -251,7 +265,17 @@ void ilx_reserve_heap_area(void)
 {
     int rw = 0;
     take_holes(ILX_BRK_BASE, ILX_BRK_BASE + ILX_BRK_RESERVE, "the guest's heap", &rw);
-    if (rw) drain_heap_inside(ILX_BRK_BASE, ILX_BRK_BASE + ILX_BRK_RESERVE);
+    if (rw) {
+        /* Draining exists to stop the host allocator from handing out memory
+           in the Guest's heap range. Only do it when a probe allocation
+           actually lands there: on iOS the malloc zones live elsewhere and
+           draining just walks the allocator up to the jetsam limit. */
+        void *probe = malloc(4096);
+        uintptr_t pv = (uintptr_t)probe;
+        free(probe);
+        if (pv >= ILX_BRK_BASE && pv < ILX_BRK_BASE + ILX_BRK_RESERVE)
+            drain_heap_inside(ILX_BRK_BASE, ILX_BRK_BASE + ILX_BRK_RESERVE);
+    }
 }
 
 /*
@@ -633,9 +657,16 @@ static int load_one(const char *path, uint64_t forced_bias, ilx_image *img)
     void *got = mmap(want, span_end - span_start, PROT_READ | PROT_WRITE | PROT_EXEC,
                      MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
 #endif
-    if (got == MAP_FAILED)
+    if (got == MAP_FAILED) {
+#ifdef __aarch64__
+        if (!img->is_dyn && span_start < 0x100000000ULL)
+            die("%s: non-PIE ET_EXEC linked at 0x%llx (%zu bytes) cannot be mapped on arm64 Darwin/iOS "
+                "(XNU enforces a 4 GB __PAGEZERO at 0x0..0x100000000). Use a PIE (ET_DYN) build or Node.js/npm package instead.",
+                path, (unsigned long long)span_start, (size_t)(span_end - span_start));
+#endif
         die("cannot map guest image at 0x%llx (%zu bytes): %s",
             (unsigned long long)span_start, (size_t)(span_end - span_start), strerror(errno));
+    }
     if (ilx_verbose)
         printf("  image mapped at 0x%llx..0x%llx\n",
                (unsigned long long)span_start, (unsigned long long)span_end);
@@ -921,6 +952,21 @@ int ilx_unpatch_file(const char *path)
  * intersection is copied into the mapping -- mprotecting first, because a
  * library's text is mapped read-only and execute-only.
  */
+/* Rewrite the Linux-only instructions (svc, mrs/msr tpidr_el0) inside a Guest
+ * range that has just been made executable -- typically mprotect(PROT_EXEC)
+ * after the Guest wrote its own code. Idempotent: already-rewritten sentinels
+ * do not match the patterns again. */
+void ilx_patch_memory(uint64_t addr, uint64_t len)
+{
+    if (!len) return;
+    ilx_image tmp;
+    memset(&tmp, 0, sizeof tmp);
+    rewrite_code((unsigned char *)(uintptr_t)addr, (size_t)len, 0, &tmp);
+#ifdef __aarch64__
+    __builtin___clear_cache((char *)(uintptr_t)addr, (char *)(uintptr_t)(addr + len));
+#endif
+}
+
 long ilx_patch_mapped(int fd, uint64_t file_off, uint64_t vaddr, uint64_t len, int prot)
 {
     if (fd < 0 || !len) return 0;
@@ -1106,7 +1152,9 @@ void ilx_build_stack(ilx_image *img, int argc, char **argv, char **envp,
 #endif
     void *m = mmap((void *)(uintptr_t)(top - ILX_STACK_SIZE), ILX_STACK_SIZE,
                    PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0);
+    if (ilx_verbose) printf("[stack] mmap=%p\n", m);
     if (m == MAP_FAILED) die("cannot map guest stack: %s", strerror(errno));
+    if (ilx_verbose) printf("[stack] mapped; filling\n");
 
     ilx_maps_add(top - ILX_STACK_SIZE, top, 3 /*rw*/, 0, "[stack]");
     /*

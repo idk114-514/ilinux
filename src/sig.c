@@ -146,11 +146,16 @@ int ilx_sig_darwin_to_lx(int d)  { return (d >= 0 && d < 32) ? darwin2lx[d] : 0;
  * fault handler longjmps back here when the probe is active. */
 static sigjmp_buf g_probe_jb;
 static volatile sig_atomic_t g_probe_on;
+static volatile uint64_t g_probe_tid;
 
 int ilx_probe_fault(int sig)
 {
     if (!g_probe_on) return 0;
+    uint64_t tid = g_probe_tid;
+    if (tid && tid != (uint64_t)ilx_raw0(ILX_CLASS_UNIX | 372 /* thread_selfid */))
+        return 0;
     g_probe_on = 0;
+    g_probe_tid = 0;
     siglongjmp(g_probe_jb, sig ? sig : 1);
 }
 
@@ -158,9 +163,11 @@ int ilx_mem_read(uint64_t addr, uint64_t *out)
 {
     int r = sigsetjmp(g_probe_jb, 1);
     if (r) return -1;
+    g_probe_tid = (uint64_t)ilx_raw0(ILX_CLASS_UNIX | 372 /* thread_selfid */);
     g_probe_on = 1;
     *out = *(volatile uint64_t *)(uintptr_t)addr;
     g_probe_on = 0;
+    g_probe_tid = 0;
     return 0;
 }
 
@@ -168,11 +175,41 @@ int ilx_mem_write(uint64_t addr, uint64_t val)
 {
     int r = sigsetjmp(g_probe_jb, 1);
     if (r) return -1;
+    g_probe_tid = (uint64_t)ilx_raw0(ILX_CLASS_UNIX | 372 /* thread_selfid */);
     g_probe_on = 1;
     *(volatile uint64_t *)(uintptr_t)addr = val;
     g_probe_on = 0;
+    g_probe_tid = 0;
     return 0;
 }
+
+#if defined(__aarch64__) && defined(ILX_IOS)
+/* Fault-guarded runtime self-test of genuine RWX code execution and in-place
+   rewriting on iOS.  Returns 1 only if writing + executing + rewriting without
+   mprotect succeeds with zero faults; returns 0 if PPL/W^X traps. */
+int ilx_probe_rwx_page(void *page)
+{
+    uint32_t *code = (uint32_t *)page;
+    if (sigsetjmp(g_probe_jb, 1) != 0) {
+        g_probe_on = 0;
+        g_probe_tid = 0;
+        return 0;
+    }
+    g_probe_tid = (uint64_t)ilx_raw0(ILX_CLASS_UNIX | 372 /* thread_selfid */);
+    g_probe_on = 1;
+    code[0] = 0x52800540u; /* mov w0, #42 */
+    code[1] = 0xd65f03c0u; /* ret */
+    __builtin___clear_cache((char *)code, (char *)(code + 2));
+    int (*fn)(void) = (int (*)(void))(void *)code;
+    int r1 = fn();
+    code[0] = 0x52800c60u; /* mov w0, #99 */
+    __builtin___clear_cache((char *)code, (char *)(code + 2));
+    int r2 = fn();
+    g_probe_on = 0;
+    g_probe_tid = 0;
+    return (r1 == 42 && r2 == 99) ? 1 : 0;
+}
+#endif
 
 /* The five signals whose Darwin disposition belongs to the runtime, not to the
    guest: they are how the guest's traps and faults reach us at all.  A guest
@@ -1267,6 +1304,26 @@ long ilx_sig_kill(const uint64_t *a, int is_tgkill)
     int d = lx2darwin[sig];
     if (!d) return 0;                             /* nothing to send */
     long self = ilx_raw0(ILX_CLASS_UNIX | 20 /* getpid */);
+    /* Self-targeted runtime signals (SIGSEGV/SIGBUS/SIGILL/SIGFPE/SIGTRAP, e.g.
+       Blender's crash handler calling raise(SIGSEGV) or HotSpot/Chromium):
+       sending raw Darwin kill(self, SIGSEGV) synchronously fires ilx_fault inside
+       _ilx_rawcall with was_in_runtime=1! Handle cleanly in software instead. */
+    if (is_runtime_signal(d) && (pid == (int)self || pid == 0)) {
+        uint64_t h = g_act[sig].handler;
+        if (h == LX_SIG_IGN) return 0;
+        if (h > LX_SIG_IGN) {
+            ilx_siginfo info;
+            memset(&info, 0, sizeof info);
+            info.lx_sig   = sig;
+            info.code     = is_tgkill ? LX_SI_TKILL : LX_SI_USER;
+            info.from_pid = (int)self;
+            queue_signal(&info, g_mask);
+            return 0;
+        }
+        /* SIG_DFL for fatal runtime signal: terminate cleanly with 128 + sig. */
+        ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 128 + sig);
+        for (;;) { }
+    }
     if (is_tgkill && pid == (int)self) {
         g_tkill_sig = sig;
         g_tkill_pid = pid;
@@ -1451,6 +1508,8 @@ void ilx_sig_fork_child(void)
         g_rt_ranges[i].hi = 0;
     }
     g_rt_n = 1;
+    g_probe_on = 0;
+    g_probe_tid = 0;
     ilx_sig_install_altstack_for_thread();
     /* Linux does not carry pending signals across fork: the child starts with
        an empty set.  Ours is ordinary memory, so without this the child could

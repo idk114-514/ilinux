@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Core jailbreak / unsandboxed Linux runtime entitlements -->
+	<key>platform-application</key>
+	<true/>
+	<key>com.apple.private.security.no-container</key>
+	<true/>
+	<key>com.apple.private.security.no-sandbox</key>
+	<true/>
+	<key>com.apple.private.skip-library-validation</key>
+	<true/>
+	<key>com.apple.system-task-ports</key>
+	<true/>
+	<key>task_for_pid-allow</key>
+	<true/>
+	<key>get-task-allow</key>
+	<true/>
+	<key>dynamic-codesigning</key>
+	<true/>
+
+	<!-- Local Network / TCP-UDP Server listening (sshd / dropbear / http / VNC) -->
+	<key>com.apple.security.network.server</key>
+	<true/>
+	<key>com.apple.security.network.client</key>
+	<true/>
+	<key>com.apple.developer.networking.multicast</key>
+	<true/>
+	<key>com.apple.private.network.socket-delegate</key>
+	<true/>
+	<key>com.apple.multitasking.systemappassertions</key>
+	<true/>
+
+	<!-- Memory & VA expansion -->
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+	<key>com.apple.private.memorystatus</key>
+	<true/>
+
+	<!-- ARM64 x18 preservation across traps & preemption (Linux aarch64 ABI) -->
+	<key>com.apple.private.custom-x18-abi</key>
+	<true/>
+	<key>com.apple.private.uexc</key>
+	<true/>
+
+	<!-- Apple GPU / Metal / MoltenVK / IOSurface access -->
+	<key>com.apple.private.gpu-restricted</key>
+	<true/>
+	<key>com.apple.MTLDevice.allow-command-buffer-executions-in-background</key>
+	<true/>
+	<key>com.apple.security.iokit-user-client-class</key>
+	<array>
+		<string>AGXDeviceUserClient</string>
+		<string>AGXCommandQueue</string>
+		<string>AGXSharedUserClient</string>
+		<string>IOGPUDeviceUserClient</string>
+		<string>IOGPUCommandQueue</string>
+		<string>IOSurfaceRootUserClient</string>
+	</array>
+</dict>
+</plist>

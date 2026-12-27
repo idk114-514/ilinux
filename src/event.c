@@ -22,6 +22,7 @@
 
 #include <poll.h>
 #include <sys/select.h>
+#include <sys/stat.h>
 #include <sys/time.h>
 #include <errno.h>
 #include <string.h>
@@ -93,7 +94,17 @@ long ilx_event_poll(void *fds, unsigned long nfds, int timeout_ms)
         int extra = ilx_timerfd_poll_mark(in, nfds);   /* due ones become POLLIN */
         if (extra > 0) r += extra;
         for (unsigned long i = 0; i < nfds; i++) {
-            in[i].revents = ev_to_lx(in[i].revents);
+            short rev = ev_to_lx(in[i].revents);
+            /* XNU reports POLLPRI alongside POLLIN on readable pipes/FIFOs;
+               Linux never does. NSPR translates POLLPRI to PR_POLL_EXCEPT,
+               which causes Firefox's nsSocketTransportService to rebuild its
+               pollable-event pipe in a 100% CPU loop. */
+            if ((rev & (POLLIN | POLLPRI)) == (POLLIN | POLLPRI)) {
+                struct stat st;
+                if (fstat(in[i].fd, &st) == 0 && !S_ISSOCK(st.st_mode))
+                    rev &= (short)~POLLPRI;
+            }
+            in[i].revents = rev;
             in[i].events = saved[i];
         }
     }

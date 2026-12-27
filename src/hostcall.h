@@ -28,6 +28,8 @@
 #define ILX_HC_MOD_AMX        1
 #define ILX_HC_MOD_GPU        2
 #define ILX_HC_MOD_USB        3
+#define ILX_HC_MOD_GLES       4
+#define ILX_HC_MOD_AUDIO      5
 #define ILX_HC_MOD_MAX        8
 
 /* Capability bitmask returned by (ILX_HC_MOD_CORE, ILX_HC_CORE_CAPS) */
@@ -35,6 +37,8 @@
 #define ILX_HC_CAP_AMX        (1ULL << 1)
 #define ILX_HC_CAP_GPU        (1ULL << 2)
 #define ILX_HC_CAP_USB        (1ULL << 3)
+#define ILX_HC_CAP_GLES       (1ULL << 4)
+#define ILX_HC_CAP_AUDIO      (1ULL << 5)
 
 /* CORE module ops */
 #define ILX_HC_CORE_ABI_VER   0
@@ -137,6 +141,18 @@ typedef struct {
 #define ILX_HC_USB_INFO       0   /* bit0=serial, bit1=libusb_dylib */
 #define ILX_HC_USB_LIST_TTY   1   /* a0=buf, a1=buflen -> "ttyUSB0=/dev/cu...\n" */
 
+/* Native OpenGL ES / EGL module ops (independent from Vulkan/MoltenVK) */
+#define ILX_HC_GLES_INFO         0 /* returns 1 if native GLES/GL loaded */
+#define ILX_HC_GLES_GET_PROC     1 /* a0 = const char *name -> wrapped guest fn */
+#define ILX_HC_GLES_CREATE_CTX   2 /* a0 = major (2|3), a1 = share_ctx -> ctx_id */
+#define ILX_HC_GLES_DESTROY_CTX  3 /* a0 = ctx_id -> 0 */
+#define ILX_HC_GLES_CREATE_SURF  4 /* a0 = kind(0=pb,1=x11), a1=win, a2=w, a3=h -> surf_id */
+#define ILX_HC_GLES_DESTROY_SURF 5 /* a0 = surf_id -> 0 */
+#define ILX_HC_GLES_MAKE_CURRENT 6 /* a0 = ctx_id, a1 = draw_surf, a2 = read_surf -> 0 */
+#define ILX_HC_GLES_SWAP_BUFFERS 7 /* a0 = surf_id -> 0 */
+#define ILX_HC_GLES_QUERY_SURF   8 /* a0 = surf_id, a1 = uint32_t *w, a2 = uint32_t *h -> 0 */
+#define ILX_HC_GLES_X11_INFO     9 /* a0 = uint32_t *visual_id, a1 = uint32_t *depth -> 0 */
+
 /* Hostcall module dispatch signature */
 typedef int64_t (*ilx_hc_mod_fn)(uint64_t op, uint64_t a0, uint64_t a1,
                                  uint64_t a2, uint64_t a3, uint64_t a4, uint64_t a5);
@@ -146,6 +162,9 @@ void     ilx_hostcall_init(void);
 void     ilx_hostcall_set_main_sp(uint64_t host_sp);
 uint64_t ilx_hostcall_trampoline_addr(void);
 int      ilx_hostcall_register(uint64_t mod_id, const char *name, ilx_hc_mod_fn fn);
+#ifdef __aarch64__
+void    *ilx_hc_wrap_fn(void *host_fn);
+#endif
 
 /* Assembly entry point in raw.S */
 extern int64_t ilx_hostcall_trampoline(uint64_t mod_id, uint64_t op_id,
@@ -164,6 +183,22 @@ void ilx_mod_gpu_init(void);
 void ilx_mod_usb_init(void);
 int  ilx_usb_resolve_dev(const char *guest, char *out, size_t outsz);
 long ilx_usb_tty_ioctl(int fd, uint64_t req, uint64_t arg);
+#endif
+#ifdef ILX_MOD_GLES
+void ilx_mod_gles_init(void);
+#endif
+#ifdef ILX_MOD_AUDIO
+struct iovec;
+void ilx_mod_audio_init(void);
+int  ilx_audio_match_path(const char *guest);
+int  ilx_audio_is(int fd);
+long ilx_audio_open(const char *guest, int lxflags);
+void ilx_audio_closed(int fd);
+void ilx_audio_dup(int oldfd, int newfd);
+void ilx_audio_fork_child(void);
+long ilx_audio_write(int fd, const void *buf, size_t len);
+long ilx_audio_writev(int fd, const struct iovec *iov, int iovcnt);
+long ilx_audio_ioctl(int fd, uint64_t req, uint64_t arg);
 #endif
 
 #endif /* ILX_HOSTCALL_H */
