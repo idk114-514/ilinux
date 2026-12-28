@@ -36,6 +36,7 @@ static int ilx_next_guest_tid(void);
 #include <sys/time.h>
 #include <mach/mach.h>
 #include "ios_compat.h"
+#include "dbt_arm64.h"
 
 #define ILX_MAX_THREADS ILX_THREAD_SLOTS
 
@@ -407,6 +408,11 @@ static void *thread_main(void *arg)
        guest's exit(2) comes back to it with a longjmp -- on the stack Darwin
        gave this thread, which is where pthread_exit() expects to be. */
     if (setjmp(t->exit_jmp) == 0) {
+#ifdef __aarch64__
+        if (ilx_dbt_active()) {
+            ilx_dbt_run_thread(t->regs, t->resume_rip, t->resume_rsp, t->resume_rax, t->guest_tp);
+        }
+#endif
         ilx_gs_base_set(t->guest_tp);
         ilx_thread_resume(t->regs, t->resume_rip, t->resume_rsp, t->resume_rax);
     }

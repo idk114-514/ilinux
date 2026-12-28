@@ -15,7 +15,7 @@ CC_IOS   ?= clang
 endif
 ARCH_FLG := -arch arm64 -miphoneos-version-min=14.0 $(if $(IOS_SDK),-isysroot $(IOS_SDK))
 
-VERSION  := 0.8.8
+VERSION  := 0.9.9
 APP_DIR  := build/Payload/iLinux.app
 IPA_OUT  := build/iLinux.ipa
 DEB_RH   := build/com.ilinux.ios_$(VERSION)_iphoneos-arm64e.deb
@@ -35,6 +35,7 @@ RT_SRC   := $(RT_DIR)/src/main.c $(RT_DIR)/src/loader.c $(RT_DIR)/src/trap.c \
             $(RT_DIR)/src/mod_audio.c $(RT_DIR)/src/raw.S
 RT_CFLAGS := $(ARCH_FLG) -O1 -Wall -Wno-unused-function -Wno-comment \
              -DILX_IOS=1 -DILX_MOD_AMX=1 -DILX_MOD_GPU=1 -DILX_MOD_GLES=1 -DILX_MOD_AUDIO=1 -I$(RT_DIR)/src
+DBT_OBJ  := build/dbt_arm64.o
 
 # 2. UIKit + CoreText + Metal GUI App sources
 APP_SRC  := src/main.m src/AppDelegate.m src/ILXSettings.m \
@@ -51,9 +52,13 @@ GUEST_LIBS_DIR     ?= ../guest-libs
 
 all: $(IPA_OUT) debs
 
-$(APP_DIR)/ilinux-ios: $(RT_SRC) $(RT_DIR)/src/ilx.h $(RT_DIR)/src/ios_compat.h $(RT_DIR)/src/hostcall.h
+$(DBT_OBJ): $(RT_DIR)/src/dbt_arm64.c $(RT_DIR)/src/dbt_arm64.h $(RT_DIR)/src/ilx.h $(RT_DIR)/src/ios_compat.h
+	@mkdir -p build
+	$(CC_IOS) $(subst -O1,-O2,$(RT_CFLAGS)) -c $(RT_DIR)/src/dbt_arm64.c -o $@
+
+$(APP_DIR)/ilinux-ios: $(RT_SRC) $(DBT_OBJ) $(RT_DIR)/src/ilx.h $(RT_DIR)/src/ios_compat.h $(RT_DIR)/src/hostcall.h
 	@mkdir -p $(APP_DIR)
-	$(CC_IOS) $(RT_CFLAGS) $(RT_SRC) -Wl,-rpath,@executable_path/Frameworks -o $@ -pthread
+	$(CC_IOS) $(RT_CFLAGS) $(RT_SRC) $(DBT_OBJ) -Wl,-rpath,@executable_path/Frameworks -o $@ -pthread
 
 $(APP_DIR)/iLinux: $(APP_SRC) src/*.h
 	@mkdir -p $(APP_DIR)

@@ -72,7 +72,7 @@ typedef NS_ENUM(NSInteger, ILXSettingsSection) {
     switch (section) {
     case ILXSecEnvironment:  return 3; /* Rootfs, Shell, Restart Shell Now */
     case ILXSecTerminal:     return 7; /* Theme, Font Size, Cursor Style, Cursor Blink, Scrollback, Haptic, Compact Landscape */
-    case ILXSecRuntimeFlags: return 8; /* Metal/Vulkan, Native OpenGLES, Zink GL, Mem Limit, OOM Killer, Keep Alive, Skip x18, Verbose */
+    case ILXSecRuntimeFlags: return 9; /* OpenGL, Vulkan, Resolution, Mem Limit, OOM Killer, Non-PIE DBT, Keep Alive, Skip x18, Verbose */
     case ILXSecDiagnostics:  return 4; /* GPU, MoltenVK, Guest Libs, Version */
     default: return 0;
     }
@@ -98,7 +98,7 @@ typedef NS_ENUM(NSInteger, ILXSettingsSection) {
         return @"Pinch to zoom, long-press or double-tap to select & copy, and use the iOS Chinese keyboard directly for UTF-8 IME input.";
     }
     if (section == ILXSecRuntimeFlags) {
-        return @"OpenGL/GLES and Vulkan backends are independently switchable without overwriting rootfs libraries. Display Resolution applies to the zero-copy X11 (Xvfb) and VNC launchers. Userland OOM Killer logs to /dev/kmsg (dmesg).";
+        return @"OpenGL/GLES and Vulkan backends are independently switchable without overwriting rootfs libraries. Non-PIE DBT Compatibility translates legacy ET_EXEC (< 4 GB) binaries like Debian python3.13, gcc, uv, and claude with zero overhead on normal PIE apps. Userland OOM Killer logs to /dev/kmsg (dmesg).";
     }
     return nil;
 }
@@ -212,10 +212,14 @@ typedef NS_ENUM(NSInteger, ILXSettingsSection) {
             cell.accessoryView = [self makeSwitchWithTag:206 on:cfg.enableOomKiller];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
         } else if (ip.row == 5) {
+            cell.textLabel.text = @"Non-PIE DBT Compatibility";
+            cell.accessoryView = [self makeSwitchWithTag:208 on:cfg.enableNonPieDBT];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+        } else if (ip.row == 6) {
             cell.textLabel.text = @"Keep Alive in Background";
             cell.accessoryView = [self makeSwitchWithTag:204 on:cfg.keepAliveInBackground];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
-        } else if (ip.row == 6) {
+        } else if (ip.row == 7) {
             cell.textLabel.text = @"Skip x18 Startup Probe";
             cell.accessoryView = [self makeSwitchWithTag:202 on:cfg.skipX18Probe];
             cell.selectionStyle = UITableViewCellSelectionStyleNone;
@@ -274,6 +278,7 @@ typedef NS_ENUM(NSInteger, ILXSettingsSection) {
     case 205: cfg.forceZinkGL = sw.on; self.needsRestart = YES; break;
     case 206: cfg.enableOomKiller = sw.on; break;
     case 207: cfg.enableNativeGLES = sw.on; self.needsRestart = YES; break;
+    case 208: cfg.enableNonPieDBT = sw.on; self.needsRestart = YES; break;
     default: break;
     }
     [cfg notifyChanged];

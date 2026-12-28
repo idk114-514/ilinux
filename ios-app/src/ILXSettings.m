@@ -105,6 +105,7 @@ static const NSInteger kThemeCount = (NSInteger)(sizeof(kThemes) / sizeof(kTheme
             @"ILXKeepAliveBackground": @YES,
             @"ILXMemoryLimitMB": @(ilx_default_mem_limit_mb()),
             @"ILXEnableOomKiller": @YES,
+            @"ILXEnableNonPieDBT": @YES,
             @"ILXThemeIndex": @0,
             @"ILXFontSize": @13.0,
             @"ILXCursorStyle": @0,
@@ -288,6 +289,9 @@ static const NSInteger kThemeCount = (NSInteger)(sizeof(kThemes) / sizeof(kTheme
 
 - (BOOL)enableOomKiller { return [[NSUserDefaults standardUserDefaults] boolForKey:@"ILXEnableOomKiller"]; }
 - (void)setEnableOomKiller:(BOOL)v { [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"ILXEnableOomKiller"]; }
+
+- (BOOL)enableNonPieDBT { return [[NSUserDefaults standardUserDefaults] boolForKey:@"ILXEnableNonPieDBT"]; }
+- (void)setEnableNonPieDBT:(BOOL)v { [[NSUserDefaults standardUserDefaults] setBool:v forKey:@"ILXEnableNonPieDBT"]; }
 
 - (NSInteger)themeIndex {
     NSInteger idx = [[NSUserDefaults standardUserDefaults] integerForKey:@"ILXThemeIndex"];

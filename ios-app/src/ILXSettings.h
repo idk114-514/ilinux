@@ -62,6 +62,7 @@ typedef struct {
 @property (nonatomic, assign) BOOL keepAliveInBackground;
 @property (nonatomic, assign) NSInteger memoryLimitMB; /* 0 = Host RAM */
 @property (nonatomic, assign) BOOL enableOomKiller;
+@property (nonatomic, assign) BOOL enableNonPieDBT;
 
 /* Terminal appearance & behavior */
 @property (nonatomic, assign) NSInteger themeIndex;

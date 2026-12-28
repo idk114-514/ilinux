@@ -17,7 +17,7 @@ ifeq ($(UNAME_M),arm64)
 # signal delivery and preemption (Linux aarch64 uses x18 as a normal GPR).
 CFLAGS  += -mmacosx-version-min=11.0
 LDFLAGS := -pthread -Wl,-platform_version,macos,11.0,11.0
-ARCH_SRC :=
+ARCH_SRC := build/dbt_arm64.o
 else
 # Intel (x86_64): link non-PIE at 0x10000 with __ILX_LOW reserving
 # 0x400000..0x10000000 so Linux non-PIE guests can load at 0x400000.
@@ -68,9 +68,13 @@ SRC    := src/main.c src/loader.c src/trap.c src/gs.c src/fs.c src/sig.c src/tty
           src/event.c src/net.c src/proc.c src/thread.c src/epoll.c src/dis.c \
           src/inotify.c src/timerfd.c src/signalfd.c src/posixtimer.c src/ptrace.c \
           src/shm.c src/vdso.c src/hostcall.c $(MOD_SRC) $(ARCH_SRC) src/raw.S
-HDR    := src/ilx.h src/hostcall.h src/ios_compat.h
+HDR    := src/ilx.h src/hostcall.h src/ios_compat.h src/dbt_arm64.h
 
 all: build/ilinux
+
+build/dbt_arm64.o: src/dbt_arm64.c src/dbt_arm64.h $(HDR)
+	@mkdir -p build
+	$(CC) $(subst -O1,-O2,$(CFLAGS)) -c src/dbt_arm64.c -o $@
 
 build/ilinux: $(SRC) $(HDR)
 	@mkdir -p build

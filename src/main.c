@@ -6,6 +6,7 @@
  * ILX_VERBOSE=1 prints what the loader and the syscall layer are doing.
  */
 #include "ilx.h"
+#include "dbt_arm64.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -317,7 +318,7 @@ int main(int argc, char **argv)
     { extern void ilx_hostcall_init(void); ilx_hostcall_init(); }
     if (scratch_tp) {
         ilx_guest_tp = scratch_tp;
-        ilx_gs_base_set(scratch_tp);
+        if (!ilx_dbt_active()) ilx_gs_base_set(scratch_tp);
     }
     if (ilx_verbose) fprintf(stdout, "[ilx/main] jumping to %#llx sp=%#llx\n", (unsigned long long)entry, (unsigned long long)sp);
     ilx_jump(entry, sp, 0);

@@ -361,6 +361,7 @@ static int ilx_read_oom_adj(NSString *rootfs, pid_t pid) {
     [envArr addObject:[NSString stringWithFormat:@"ILX_ROOT=%@", self.rootfsPath]];
     [envArr addObject:[NSString stringWithFormat:@"ILX_LIBS=%@", [[self class] bundledGuestLibsPath]]];
     [envArr addObject:[NSString stringWithFormat:@"ILX_MEM_LIMIT_MB=%ld", (long)cfg.memoryLimitMB]];
+    [envArr addObject:(cfg.enableNonPieDBT ? @"ILX_NONPIE_DBT=1" : @"ILX_NONPIE_DBT=0")];
     [envArr addObject:@"ILX_NO_SHARE_CWD=1"];
     [envArr addObject:@"ILX_HOME=/root"];
     [envArr addObject:@"ILX_CHDIR=/root"];
