@@ -15,7 +15,7 @@ CC_IOS   ?= clang
 endif
 ARCH_FLG := -arch arm64 -miphoneos-version-min=14.0 $(if $(IOS_SDK),-isysroot $(IOS_SDK))
 
-VERSION  := 0.9.9
+VERSION  := 0.9.10
 APP_DIR  := build/Payload/iLinux.app
 IPA_OUT  := build/iLinux.ipa
 DEB_RH   := build/com.ilinux.ios_$(VERSION)_iphoneos-arm64e.deb

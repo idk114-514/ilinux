@@ -615,11 +615,10 @@ static void code_cache_init(void)
 #ifdef ILX_IOS
         mach_vm_address_t rw_a = 0;
         if (mach_vm_allocate(mach_task_self(), &rw_a, DBT_CODE_CAP, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
-            /* Request RWX max-prot so dual-mapped RX alias can take VM_PROT_EXECUTE. */
-            (void)mach_vm_protect(mach_task_self(), rw_a, DBT_CODE_CAP, TRUE,
-                                  VM_PROT_READ | VM_PROT_WRITE | VM_PROT_EXECUTE);
             /* Try dual-mapping (permanent RX alias + permanent RW backing) via
-               mach_vm_remap so concurrent worker threads NEVER race on mprotect W^X! */
+               mach_vm_remap so concurrent worker threads NEVER race on mprotect W^X!
+               NOTE: Do NOT call mach_vm_protect(..., set_maximum=TRUE, RWX) on iOS;
+               XNU strips VM_PROT_EXECUTE from max_prot when WRITE|EXECUTE is passed! */
             mach_vm_address_t rx_a = 0;
             vm_prot_t cur_p = 0, max_p = 0;
             kern_return_t rkr = mach_vm_remap(mach_task_self(), &rx_a, DBT_CODE_CAP, 0,
