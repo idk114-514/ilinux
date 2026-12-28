@@ -37,6 +37,7 @@
  * Darwin libc except where it has first switched back to the Darwin TCB.
  */
 #include "ilx.h"
+#include "dbt_arm64.h"
 
 #include <signal.h>
 #include <setjmp.h>
@@ -598,8 +599,10 @@ int ilx_sig_deliver(const ilx_siginfo *si, ucontext_t *uc, int force)
     uint64_t restorer = act->restorer;
     if (!(act->flags & LX_SA_RESTORER) || !restorer) restorer = (uint64_t)(uintptr_t)ilx_sig_restorer;
 
+    if (on_alt && frame < 0x100000000ULL)
+        ilx_dbt_note_low_sp(frame);
     ilx_thread_deliver_inc();
-    unsigned char *f = (unsigned char *)(uintptr_t)frame;
+    unsigned char *f = (unsigned char *)(uintptr_t)ilx_dbt_va_to_host(frame);
     memset(f, 0, F_END);
 
 #ifdef __aarch64__
@@ -803,7 +806,7 @@ int ilx_sig_return(ucontext_t *uc)
     uint64_t cur_sp = r->__sp;
     uint64_t frame = cur_sp;
     if (!plausible(frame)) { st("[ilx] rt_sigreturn with a wild frame\n"); return -1; }
-    const unsigned char *f = (const unsigned char *)(uintptr_t)frame;
+    const unsigned char *f = (const unsigned char *)(uintptr_t)ilx_dbt_va_to_host(frame);
     const unsigned char *mc = f + F_UC_MCTX;
     uint64_t new_sp = *(const uint64_t *)(mc + 256);
     uint64_t new_pc = *(const uint64_t *)(mc + 264);
@@ -979,6 +982,18 @@ static void ilx_sig_async(int dsig, siginfo_t *si, void *vctx)
         queue_signal(&info, ilx_sig_mask_for_rsp(guest_rsp));
         return;
     }
+
+#ifdef __aarch64__
+    /* In non-PIE DBT mode, NEVER rewrite a live host Darwin ucontext to jump
+       directly to a raw guest handler PC (< 4 GB -> __PAGEZERO SIGSEGV!).
+       Queue the async signal here; ilx_trap_dispatch_dbt() delivers it cleanly
+       onto the translated guest context at the next syscall boundary. */
+    if (ilx_dbt_active()) {
+        sig_trace("dbt async -> queued", info.lx_sig);
+        queue_signal(&info, ilx_sig_mask_for_rsp(guest_rsp));
+        return;
+    }
+#endif
 
     /*
      * plausible() says where a guest frame may be built.  The interrupted
@@ -1244,8 +1259,8 @@ void ilx_sig_queue_self(int lx, int timerid, int overrun, long value)
    signal frames on another thread's stack. */
 long ilx_sig_altstack(const uint64_t *a, uint64_t rsp)
 {
-    const unsigned char *in = (const unsigned char *)(uintptr_t)a[0];
-    unsigned char *out = (unsigned char *)(uintptr_t)a[1];
+    const unsigned char *in = a[0] ? (const unsigned char *)(uintptr_t)ilx_dbt_va_to_host(a[0]) : NULL;
+    unsigned char *out = a[1] ? (unsigned char *)(uintptr_t)ilx_dbt_va_to_host(a[1]) : NULL;
     struct ilx_altstack *alt = alt_for(rsp);
 
     if (out) {

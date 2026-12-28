@@ -20,6 +20,7 @@
 #include <mach-o/getsect.h>
 #include <mach/mach.h>
 #include "ios_compat.h"
+#include "dbt_arm64.h"
 
 int ilx_verbose = 0;
 
@@ -524,14 +525,28 @@ static int load_one(const char *path, uint64_t forced_bias, ilx_image *img)
     if (hi == 0) die("%s: no PT_LOAD segments", path);
 
     uint64_t bias;
+    uint64_t host_bias = 0;
     if (forced_bias) {
         bias = forced_bias;
     } else if (img->is_dyn) {
         bias = ILX_PIE_BASE;
     } else {
-        /* A classic ET_EXEC linked at 0x400000: keep it exactly where Linux would
-           put it, which works because this loader is pinned far below (0x10000). */
+        /* A classic ET_EXEC linked at 0x400000: keep guest VA == p_vaddr.
+           On arm64 Darwin/iOS (4 GB __PAGEZERO), activate the low-4GB-window
+           DBT and back the image in the shadow window at host_bias + p_vaddr! */
         bias = 0;
+#ifdef __aarch64__
+        if (lo < 0x100000000ULL) {
+            const char *dbt_env = getenv("ILX_NONPIE_DBT");
+            if (dbt_env && dbt_env[0] == '0') {
+                die("%s: non-PIE ET_EXEC linked at 0x%llx (%llu bytes) cannot be mapped natively "
+                    "on arm64 Darwin/iOS (4 GB __PAGEZERO). Enable Non-PIE DBT Compatibility in "
+                    "Settings (or unset ILX_NONPIE_DBT=0) to run it.",
+                    path, (unsigned long long)lo, (unsigned long long)(hi - lo));
+            }
+            host_bias = ilx_dbt_enable();
+        }
+#else
         uint64_t slo, shi;
         ilx_self_extent(&slo, &shi);
         if (lo < shi && lo + hi > slo)
@@ -539,6 +554,7 @@ static int load_one(const char *path, uint64_t forced_bias, ilx_image *img)
                 "(0x%llx..0x%llx)", path, (unsigned long long)lo,
                 (unsigned long long)(lo + hi), (unsigned long long)slo,
                 (unsigned long long)shi);
+#endif
     }
 
     /*
@@ -560,7 +576,7 @@ static int load_one(const char *path, uint64_t forced_bias, ilx_image *img)
      *    the interpreter is loaded here instead of after load_one() returns.
      */
     {
-        uint64_t g_lo = bias + lo, g_hi = bias + hi;
+        uint64_t g_lo = host_bias + bias + lo, g_hi = host_bias + bias + hi;
         uint64_t b_lo = (uint64_t)(uintptr_t)file, b_hi = b_lo + size;
         if (b_lo < g_hi && b_hi > g_lo) {
             size_t n = size;
@@ -625,8 +641,8 @@ static int load_one(const char *path, uint64_t forced_bias, ilx_image *img)
         remember_rewritten(path);
     }
 
-    uint64_t span_start = ALIGN_DOWN(bias + lo);
-    uint64_t span_end   = ALIGN_UP(bias + hi);
+    uint64_t span_start = ALIGN_DOWN(host_bias + bias + lo);
+    uint64_t span_end   = ALIGN_UP(host_bias + bias + hi);
     /* MAP_FIXED destroys whatever is already there, and on this Mac that is not
        necessarily nothing: Darwin hands out its heap right above where a non-PIE
        guest is linked.  Say what is being thrown away before throwing it away. */
@@ -682,9 +698,9 @@ static int load_one(const char *path, uint64_t forced_bias, ilx_image *img)
             p->p_offset <= eh->e_phoff && eh->e_phoff < p->p_offset + p->p_filesz)
             img->phdr = bias + p->p_vaddr + (eh->e_phoff - p->p_offset);
         if (p->p_type != PT_LOAD) continue;   /* PT_INTERP was read above */
-        if (p->p_filesz) memcpy((void *)(uintptr_t)(bias + p->p_vaddr), file + p->p_offset, (size_t)p->p_filesz);
+        if (p->p_filesz) memcpy((void *)(uintptr_t)(host_bias + bias + p->p_vaddr), file + p->p_offset, (size_t)p->p_filesz);
         if (p->p_memsz > p->p_filesz)
-            memset((void *)(uintptr_t)(bias + p->p_vaddr + p->p_filesz), 0,
+            memset((void *)(uintptr_t)(host_bias + bias + p->p_vaddr + p->p_filesz), 0,
                    (size_t)(p->p_memsz - p->p_filesz));
         if (ilx_verbose)
             printf("  LOAD 0x%09llx .. 0x%09llx  %c%c%c  (filesz %llu)\n",
@@ -695,17 +711,20 @@ static int load_one(const char *path, uint64_t forced_bias, ilx_image *img)
     }
 
 #ifdef __aarch64__
-    /* Apply per-segment W^X permissions and flush icache for executable segments. */
-    for (int i = 0; i < eh->e_phnum; i++) {
-        Elf64_Phdr *p = &ph[i];
-        if (p->p_type != PT_LOAD || !p->p_memsz) continue;
-        if (!(p->p_flags & PF_X)) continue;
-        uint64_t s0 = ALIGN_DOWN(bias + p->p_vaddr);
-        uint64_t s1 = ALIGN_UP(bias + p->p_vaddr + p->p_memsz);
-        if (mprotect((void *)(uintptr_t)s0, (size_t)(s1 - s0), PROT_READ | PROT_EXEC) != 0)
-            die("cannot mprotect RX 0x%llx..0x%llx: %s",
-                (unsigned long long)s0, (unsigned long long)s1, strerror(errno));
-        __builtin___clear_cache((char *)(uintptr_t)s0, (char *)(uintptr_t)s1);
+    /* Apply per-segment W^X permissions and flush icache for executable segments
+       (skipped for DBT shadow-backed non-PIE images: DBT reads code as data). */
+    if (!host_bias) {
+        for (int i = 0; i < eh->e_phnum; i++) {
+            Elf64_Phdr *p = &ph[i];
+            if (p->p_type != PT_LOAD || !p->p_memsz) continue;
+            if (!(p->p_flags & PF_X)) continue;
+            uint64_t s0 = ALIGN_DOWN(bias + p->p_vaddr);
+            uint64_t s1 = ALIGN_UP(bias + p->p_vaddr + p->p_memsz);
+            if (mprotect((void *)(uintptr_t)s0, (size_t)(s1 - s0), PROT_READ | PROT_EXEC) != 0)
+                die("cannot mprotect RX 0x%llx..0x%llx: %s",
+                    (unsigned long long)s0, (unsigned long long)s1, strerror(errno));
+            __builtin___clear_cache((char *)(uintptr_t)s0, (char *)(uintptr_t)s1);
+        }
     }
 #endif
 
@@ -789,7 +808,14 @@ int ilx_elf_load_interp(ilx_image *img)
 
     ilx_image interp;
     memset(&interp, 0, sizeof interp);
-    if (load_one(host, ILX_INTERP_BASE, &interp) != 0) return -1;
+    uint64_t interp_base = ILX_INTERP_BASE;
+#if defined(__aarch64__) && defined(ILX_IOS)
+    /* In DBT mode on iOS, shadow window sits at 0xe00000000..0xf00000000 and
+       ld-linux + brk + stack live compactly in 0xde0000000..0xe00000000,
+       leaving 0x2c0000000..0xde0000000 (44.5 GiB) contiguous for jumbo heaps. */
+    if (ilx_dbt_active()) interp_base = 0xde0000000ULL;
+#endif
+    if (load_one(host, interp_base, &interp) != 0) return -1;
 
     img->interp_base = interp.base;
     img->interp_entry = interp.entry;
@@ -1147,6 +1173,10 @@ void ilx_build_stack(ilx_image *img, int argc, char **argv, char **envp,
      */
 #ifdef __aarch64__
     uint64_t top = ILX_STACK_TOP - ((uint64_t)(arc4random() & 0xfffULL) << 14);
+#ifdef ILX_IOS
+    if (ilx_dbt_active())
+        top = 0xe00000000ULL - ((uint64_t)(arc4random() & 0x3ffULL) << 14);
+#endif
 #else
     uint64_t top = ILX_STACK_TOP - ((uint64_t)(arc4random() & 0x3fffull) << 12);
 #endif
@@ -1285,6 +1315,9 @@ void ilx_build_stack(ilx_image *img, int argc, char **argv, char **envp,
 void ilx_jump(uint64_t entry, uint64_t rsp, uint64_t atexit_fn)
 {
 #ifdef __aarch64__
+    if (ilx_dbt_active()) {
+        ilx_dbt_run(entry, rsp, atexit_fn, ilx_guest_tp);
+    }
     extern void ilx_hostcall_set_main_sp(uint64_t host_sp);
     uint64_t hsp = 0;
     __asm__ volatile("mov %0, sp" : "=r"(hsp));

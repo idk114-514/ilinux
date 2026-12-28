@@ -40,6 +40,7 @@
 #endif
 #include <mach/mach_time.h>
 #include "ios_compat.h"
+#include "dbt_arm64.h"
 #include <stdlib.h>
 #include <mach-o/dyld.h>
 
@@ -1026,6 +1027,9 @@ uint64_t ilx_mmap_region(uint64_t len)
 {
     static uint64_t next;
 #ifdef ILX_IOS
+    static uint64_t small_next;
+    static uint64_t low_jumbo_next;
+    static uint64_t hi_jumbo_next;
     static uint64_t jumbo_next;
 #endif
     if (!next) {
@@ -1049,11 +1053,14 @@ uint64_t ilx_mmap_region(uint64_t len)
              */
 #ifdef ILX_IOS
 #ifdef __aarch64__
-            /* iOS: keep normal allocations compact in 24 GB..58 GB (below the
-               guest stack at ~60 GB) while routing large >=256 MB reservations
-               into extended VA above 64 GB when available. */
-            next = 0x600000000ULL +
-                   ((uint64_t)(arc4random() & 0xffff) << 14);
+            /* iOS: keep normal small allocations (< 256 MB) in 0x580000000..0x600000000
+               (2 GiB, modest 0..16 MB ASLR) so 0x600000000..0xeb0000000 (34.75 GiB)
+               stays completely contiguous and unfragmented around 0x800000000 (32 GiB)
+               for massive JS heap cages (Bun/JSC MarkedBlockCage, V8, PartitionAlloc). */
+            small_next = 0x580000000ULL +
+                         ((uint64_t)(arc4random() & 0x3ff) << 14);
+            low_jumbo_next = 0x280000000ULL;
+            next = 0x600000000ULL;
 #else
             next = 0x600000000ULL /* ILX_IOS */ +
                    ((uint64_t)(arc4random() & 0x3ffffff) << 12);
@@ -1071,32 +1078,88 @@ uint64_t ilx_mmap_region(uint64_t len)
     }
 
 #ifdef ILX_IOS
-    const uint64_t ios_lo = 0x600000000ULL;
-    const uint64_t ios_hi = 0xe80000000ULL;
+    const int dbt_mode      = ilx_dbt_active();
+    const uint64_t small_lo = dbt_mode ? 0x280000000ULL : 0x580000000ULL;
+    const uint64_t small_hi = dbt_mode ? 0x2c0000000ULL : 0x600000000ULL;
+    const uint64_t ios_lo   = dbt_mode ? 0x2c0000000ULL : 0x600000000ULL;
+    const uint64_t ios_hi   = dbt_mode ? 0xde0000000ULL : 0xeb0000000ULL;
     uint64_t va_max = ilx_ios_va_ceiling();
     uint64_t jumbo_lo = 0x1000000000ULL;
     uint64_t jumbo_hi = (va_max > jumbo_lo + 0x10000000ULL) ? (va_max - 0x10000000ULL) : 0;
     if (!jumbo_next) jumbo_next = jumbo_lo;
+    if (small_next < small_lo || small_next >= small_hi)
+        small_next = small_lo + ((uint64_t)(arc4random() & 0x1ff) << 14);
+    if (!low_jumbo_next) low_jumbo_next = 0x280000000ULL;
+    if (!hi_jumbo_next) hi_jumbo_next = 0x900000000ULL;
 
     uint64_t align = ILX_PAGE_SIZE;
     if (len >= (256ULL << 20)) {
         /* Naturally align power-of-2 jumbo reservations up to 32 GB so
-           Chromium PartitionAlloc (32 GB) and V8/SpiderMonkey cages (4 GB)
-           succeed on attempt #1 without 2x over-reservation. */
+           Bun MarkedBlockCage (32 GB), Chromium PartitionAlloc (32 GB), and
+           V8/SpiderMonkey cages (4 GB) succeed cleanly. */
         if ((len & (len - 1)) == 0) {
             align = len;
             if (align > 0x800000000ULL) align = 0x800000000ULL;
+            /* On 64 GB iOS VA, cap 8 GB over-allocations (e.g. 4 GB Gigacage
+               + 4 GB) to 4 GB alignment so they pack at 0x300000000..0x500000000
+               and trim to 0x300..0x400, preserving 39.5 GB contiguous above! */
+            if (dbt_mode && jumbo_hi <= jumbo_lo && len == 0x200000000ULL)
+                align = 0x100000000ULL;
         } else {
             align = (256ULL << 20);
         }
         if (jumbo_hi > jumbo_lo) {
             uint64_t r = ilx_find_free_range(jumbo_lo, jumbo_hi, &jumbo_next, len, align);
             if (r) return r;
+            if (align > ILX_PAGE_SIZE) {
+                r = ilx_find_free_range(jumbo_lo, jumbo_hi, &jumbo_next, len, ILX_PAGE_SIZE);
+                if (r) return r;
+            }
         }
-        return ilx_find_free_range(ios_lo, ios_hi, &next, len, align);
+        if (dbt_mode) {
+            /* In DBT mode [0x2c0000000..0xde0000000) is a single 44.5 GiB band.
+               Scan from ios_lo so rejected/unmapped probe slots are immediately
+               reused and lower allocations pack tightly at the bottom, leaving
+               up to 39.5 GiB contiguous across 0x800000000! */
+            uint64_t pcur = ios_lo;
+            uint64_t r = ilx_find_free_range(ios_lo, ios_hi, &pcur, len, align);
+            if (r) return r;
+            if (align > ILX_PAGE_SIZE) {
+                pcur = ios_lo;
+                r = ilx_find_free_range(ios_lo, ios_hi, &pcur, len, ILX_PAGE_SIZE);
+                if (r) return r;
+            }
+            return 0;
+        }
+        /* For medium jumbos (256 MB .. 4 GB) on 64 GB iOS VA, try the free
+           10..16 GB gap (contains 4 GB-aligned 0x300000000..0x400000000) first
+           so Gigacage / V8 cages don't fragment the 34.75 GB span around 0x800000000! */
+        if (len <= 0x100000000ULL) {
+            uint64_t r = ilx_find_free_range(0x280000000ULL, 0x400000000ULL, &low_jumbo_next, len, align);
+            if (r) return r;
+            /* Also try above 36 GB (0x900000000..0xeb0000000) before touching 0x800000000. */
+            r = ilx_find_free_range(0x900000000ULL, ios_hi, &hi_jumbo_next, len, align);
+            if (r) return r;
+        }
+        uint64_t r = ilx_find_free_range(ios_lo, ios_hi, &next, len, align);
+        if (r) return r;
+        /* Fallback to page alignment for non-power-of-2 over-allocations
+           like Bun's (size + 32 GiB) = 32.06..34.75 GiB straddling 0x800000000! */
+        if (align > ILX_PAGE_SIZE) {
+            uint64_t pcur = ios_lo;
+            r = ilx_find_free_range(ios_lo, ios_hi, &pcur, len, ILX_PAGE_SIZE);
+            if (r) return r;
+        }
+        return 0;
     }
 
-    uint64_t r = ilx_find_free_range(ios_lo, ios_hi, &next, len, ILX_PAGE_SIZE);
+    uint64_t r = ilx_find_free_range(small_lo, small_hi, &small_next, len, ILX_PAGE_SIZE);
+    if (r) return r;
+    if (!dbt_mode) {
+        r = ilx_find_free_range(0x280000000ULL, 0x400000000ULL, &low_jumbo_next, len, ILX_PAGE_SIZE);
+        if (r) return r;
+    }
+    r = ilx_find_free_range(ios_lo, ios_hi, &next, len, ILX_PAGE_SIZE);
     if (r) return r;
     if (jumbo_hi > jumbo_lo)
         return ilx_find_free_range(jumbo_lo, jumbo_hi, &jumbo_next, len, ILX_PAGE_SIZE);
@@ -1369,7 +1432,14 @@ static uint64_t heap_init(void)
            where its malloc heap lands, and this makes that variable testable
            without a rebuild. */
         const char *b = getenv("ILX_BRK_BASE");
-        g_brk_base = b && b[0] ? (uint64_t)strtoull(b, NULL, 0) : ILX_BRK_BASE;
+        uint64_t def_brk = ILX_BRK_BASE;
+#if defined(__aarch64__) && defined(ILX_IOS)
+        /* In DBT mode on iOS, ld-linux sits at 0xde0000000 and stack at 0xe00000000
+           (just below the 0xe00000000..0xf00000000 shadow window), so start brk at
+           0xde1000000 (472 MB headroom) leaving 0x2c0000000..0xde0000000 contiguous! */
+        if (ilx_dbt_active()) def_brk = 0xde1000000ULL;
+#endif
+        g_brk_base = b && b[0] ? (uint64_t)strtoull(b, NULL, 0) : def_brk;
         g_brk_cur = g_brk_base;
         g_brk_end = g_brk_base;
     }
@@ -1866,6 +1936,28 @@ static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, u
     if (!dflags) dflags = MAP_PRIVATE;
 
 #ifdef __aarch64__
+    /* In non-PIE DBT mode, a MAP_FIXED / MAP_FIXED_NOREPLACE mapping below 4 GB
+       maps into the 4 GB shadow window [low_base + addr] while returning the guest address! */
+    if (ilx_dbt_active() && (flags & (LX_MAP_FIXED | LX_MAP_FIXED_NOREPLACE)) &&
+        addr >= 0x10000ULL && addr < 0x100000000ULL) {
+        uint64_t haddr = addr + ilx_dbt_low_base();
+        int mprot = (prot & PROT_EXEC) ? (PROT_READ | PROT_WRITE) : prot;
+        int allow_ov = (flags & LX_MAP_FIXED) ? 1 : 0;
+        if (allow_ov) ilx_dbt_invalidate(addr, addr + len);
+        mmap_lock();
+#ifdef ILX_IOS
+        long rr = ilx_ios_guest_mmap_ex(haddr, len, mprot, dflags | MAP_FIXED, fd, off, allow_ov);
+#else
+        long rr = ilx_ios_guest_mmap_ex(haddr, len, mprot, dflags | MAP_FIXED, fd, off, allow_ov);
+#endif
+        mmap_unlock();
+        if (rr < 0) return rr;
+        ilx_maps_add(addr, addr + len, prot, off, "");
+        return (long)addr;
+    }
+#endif
+
+#ifdef __aarch64__
     int is_rwx = ((prot & (PROT_WRITE | PROT_EXEC)) == (PROT_WRITE | PROT_EXEC));
     int need_patch = (fd >= 0 && len && (prot & 4 /* PROT_EXEC */) && !(flags & LX_MAP_SHARED));
 #ifndef ILX_IOS
@@ -1911,8 +2003,9 @@ static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, u
     mmap_lock();
     long r = -ILX_ENOMEM;
 #ifdef ILX_IOS
+    uint64_t orig_addr = addr;
     uint64_t va_max = ilx_ios_va_ceiling();
-    if (!(flags & LX_MAP_FIXED) && addr &&
+    if (!(flags & (LX_MAP_FIXED | LX_MAP_FIXED_NOREPLACE)) && addr &&
         (addr < 0x100000000ULL || addr >= va_max || addr + len > va_max ||
          addr + len < addr || (addr & ILX_PAGE_MASK)))
         addr = 0;
@@ -1926,6 +2019,9 @@ static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, u
     if ((flags & LX_MAP_FIXED_NOREPLACE) && !(flags & LX_MAP_SHARED) && len) {
         if (!addr || (addr & ILX_PAGE_MASK)) {
             r = -ILX_EINVAL;
+        } else if (addr < 0x100000000ULL || addr >= va_max ||
+                   addr + len > va_max || addr + len < addr) {
+            r = -ILX_ENOMEM;
         } else {
             r = ilx_ios_guest_mmap_ex(addr, len, map_prot, dflags | MAP_FIXED,
                                       (int)fd, (uint64_t)off, 0);
@@ -1940,7 +2036,17 @@ static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, u
         }
     } else if (!(flags & LX_MAP_FIXED) && !(flags & LX_MAP_SHARED) && len) {
         int placed = 0;
-        if (addr != 0) {
+        /* If guest passed a 32 GiB-aligned hint above iOS VA ceiling (e.g.
+           Bun/JSC MarkedBlockCage probing 32 GiB-aligned slots), try our
+           32 GiB-aligned slot 0x800000000 directly! */
+        if (addr == 0 && orig_addr != 0 && (orig_addr & 0x7ffffffffULL) == 0 &&
+            (flags & LX_MAP_ANONYMOUS) && prot == PROT_NONE &&
+            len >= (64ULL << 20) && len <= 0x5e0000000ULL) {
+            r = ilx_ios_guest_mmap_ex(0x800000000ULL, len, map_prot, dflags | MAP_FIXED,
+                                      (int)fd, (uint64_t)off, 0);
+            if (r > 0) placed = 1;
+        }
+        if (!placed && addr != 0) {
             /* Honour guest hint strictly without overwriting existing mappings. */
             r = ilx_ios_guest_mmap_ex(addr, len, map_prot, dflags | MAP_FIXED,
                                       (int)fd, (uint64_t)off, 0);
@@ -1973,7 +2079,7 @@ static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, u
             /* Final fallback for huge anonymous reservations (e.g. Chromium
                PartitionAlloc 32 GB / 64 GB pools) if fixed jumbo slots hit an
                OS carveout: let XNU's vm_map pick any free high VA range. */
-            if (r < 0 && (flags & LX_MAP_ANONYMOUS) && len >= (256ULL << 20)) {
+            if (r < 0 && (flags & LX_MAP_ANONYMOUS) && len >= (64ULL << 20)) {
                 mach_vm_address_t a = 0;
                 mach_vm_size_t s = ((mach_vm_size_t)len + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
                 if (s && mach_vm_allocate(mach_task_self(), &a, s, VM_FLAGS_ANYWHERE) == KERN_SUCCESS) {
@@ -2002,6 +2108,11 @@ static long sys_mmap(uint64_t addr, uint64_t len, int prot, int flags, int fd, u
             r = ilx_ios_guest_mmap_ex(addr, len, map_prot, dflags, (int)fd, (uint64_t)off, 1);
         }
 #endif
+    }
+    if (len >= (64ULL << 20) && getenv("ILX_MMAPDBG")) {
+        dprintf(2, "[ilx-bigmmap] addr=%#llx len=%#llx (%llu MB) prot=%d flags=%#x fd=%d -> %#lx\n",
+                (unsigned long long)orig_addr, (unsigned long long)len,
+                (unsigned long long)(len >> 20), prot, flags, fd, r);
     }
 #else /* !ILX_IOS */
     if (!(flags & LX_MAP_FIXED) && addr == 0 && len) {
@@ -2574,12 +2685,16 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
         nozero_remove(a[0], a[0] + a[1]);
 #ifdef __aarch64__
         jit_region_remove(a[0], a[0] + a[1]);
+        if (ilx_dbt_active()) ilx_dbt_invalidate(a[0], a[0] + a[1]);
+        uint64_t uaddr = ilx_dbt_va_to_host(a[0]);
+#else
+        uint64_t uaddr = a[0];
 #endif
         mmap_lock();
 #ifdef ILX_IOS
-        long mr = ilx_ios_munmap(a[0], a[1]);
+        long mr = ilx_ios_munmap(uaddr, a[1]);
 #else
-        long mr = ilx_raw4(ILX_CLASS_UNIX | ILX_SYS_munmap, (long)a[0], (long)a[1], 0, 0);
+        long mr = ilx_raw4(ILX_CLASS_UNIX | ILX_SYS_munmap, (long)uaddr, (long)a[1], 0, 0);
 #endif
         mmap_unlock();
         return mr;
@@ -2592,6 +2707,19 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
         ilx_maps_protect(a[0], a[0] + a[1], (int)a[2]);
 #ifdef __aarch64__
         if (a[1] == 0) return 0;
+        if (ilx_dbt_active()) {
+            ilx_dbt_invalidate(a[0], a[0] + a[1]);
+            /* In DBT mode, guest code is NEVER executed directly from guest pages --
+               the translator reads guest opcodes as data and executes from g_code_base.
+               Keep PROT_EXEC pages readable as data (and strip PROT_EXEC so W^X never fails). */
+            uint64_t base_a = (a[0] >= 0x10000ULL && a[0] < 0x100000000ULL)
+                              ? (a[0] + ilx_dbt_low_base()) : a[0];
+            uint64_t hlo = base_a & ~ILX_PAGE_MASK;
+            uint64_t hhi = (base_a + a[1] + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
+            int hprot = (int)a[2];
+            if (hprot & PROT_EXEC) hprot = (hprot & ~PROT_EXEC) | PROT_READ;
+            return ilx_raw3(ILX_CLASS_UNIX | ILX_SYS_mprotect, (long)hlo, (long)(hhi - hlo), (long)hprot);
+        }
         int prot = (int)a[2];
         uint64_t lo = a[0] & ~ILX_PAGE_MASK;
         uint64_t hi = (a[0] + a[1] + ILX_PAGE_MASK) & ~ILX_PAGE_MASK;
@@ -2843,6 +2971,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
 #endif
 #ifdef __aarch64__
             g_jit_lock = 0;
+            ilx_dbt_fork_child();
 #ifdef ILX_IOS
             g_rwx_probe_lock = 0;
 #endif
@@ -3023,6 +3152,7 @@ static long dispatch(uint64_t nr, uint64_t *a, uint64_t rip, ucontext_t *uc,
 #endif
 #ifdef __aarch64__
             g_jit_lock = 0;
+            ilx_dbt_fork_child();
 #ifdef ILX_IOS
             g_rwx_probe_lock = 0;
 #endif
@@ -5332,7 +5462,39 @@ static void ilx_trap(int sig, siginfo_t *si, void *vctx)
             memset(&sinfo, 0, sizeof sinfo);
             sinfo.lx_sig = 5 /* SIGTRAP */;
             sinfo.code = 0x80 /* SI_KERNEL */;
-            if (ilx_sig_in_delivery() || ilx_sig_deliver(&sinfo, uc, 0) != 0) {
+            int delivered = 0;
+            if (!ilx_sig_in_delivery()) {
+                if (ilx_dbt_active()) {
+                    if (ilx_dbt_in_code_cache(pc) && r->__x[26]) {
+                        uint64_t ctx_ptr = r->__x[26];
+                        uint64_t gx[3];
+                        ilx_dbt_ctx_read_gx(ctx_ptr, gx);
+                        ucontext_t guc = *uc;
+                        _STRUCT_MCONTEXT64 gmc = *uc->uc_mcontext;
+                        guc.uc_mcontext = &gmc;
+                        gmc.__ss.__x[26] = gx[0];
+                        gmc.__ss.__x[27] = gx[1];
+                        gmc.__ss.__x[28] = gx[2];
+                        gmc.__ss.__pc    = ilx_dbt_host_pc_to_guest(pc);
+                        if (ilx_sig_deliver(&sinfo, &guc, 0) == 0) {
+                            uint64_t new_gx[3] = { gmc.__ss.__x[26], gmc.__ss.__x[27], gmc.__ss.__x[28] };
+                            ilx_dbt_ctx_write_gx(ctx_ptr, new_gx);
+                            for (int i = 0; i < 26; i++) r->__x[i] = gmc.__ss.__x[i];
+                            r->__fp    = gmc.__ss.__fp;
+                            r->__lr    = gmc.__ss.__lr;
+                            r->__sp    = gmc.__ss.__sp;
+                            r->__cpsr  = gmc.__ss.__cpsr;
+                            r->__x[26] = ctx_ptr;
+                            r->__x[27] = gmc.__ss.__pc;
+                            r->__pc    = ilx_dbt_indirect_stub();
+                            delivered = 1;
+                        }
+                    }
+                } else if (ilx_sig_deliver(&sinfo, uc, 0) == 0) {
+                    delivered = 1;
+                }
+            }
+            if (!delivered) {
                 uint64_t back = ilx_thread_guest_tp(guest_rsp);
                 if (!back) back = ilx_guest_tp;
                 if (back) ilx_gs_base_set(back);
@@ -5425,7 +5587,8 @@ static void ilx_trap(int sig, siginfo_t *si, void *vctx)
 
     if (!g_exiting) {
         ilx_posix_timer_reap();
-        ilx_sig_deliver_ready(uc);
+        if (!ilx_dbt_active())
+            ilx_sig_deliver_ready(uc);
         ilx_sig_apply_tty_ucontext_mask(uc);
     }
 
@@ -5474,7 +5637,12 @@ static void ilx_fault(int sig, siginfo_t *si, void *vctx)
             emu = 1;
         }
         if (emu) {
-            if (rt < 29) r->__x[rt] = val;
+            if (ilx_dbt_in_code_cache(r->__pc) && rt >= 26 && rt <= 28) {
+                uint64_t gx[3];
+                ilx_dbt_ctx_read_gx(r->__x[26], gx);
+                gx[rt - 26] = val;
+                ilx_dbt_ctx_write_gx(r->__x[26], gx);
+            } else if (rt < 29) r->__x[rt] = val;
             else if (rt == 29) r->__fp = val;
             else if (rt == 30) r->__lr = val;
             r->__pc += 4;
@@ -5490,6 +5658,17 @@ static void ilx_fault(int sig, siginfo_t *si, void *vctx)
     /* Demand W^X for Apple Silicon JIT regions (MAP_JIT APRR or soft mprotect). */
     if (!was_in_runtime && (sig == SIGBUS || sig == SIGSEGV)) {
         uint64_t faddr = (uint64_t)(uintptr_t)si->si_addr;
+        /* DBT code-cache W^X race safety net: if another thread flipped a code
+           page RW->RX during code_commit(), synchronize and retry cleanly. */
+        if (ilx_dbt_active() && faddr == r->__pc && ilx_dbt_in_code_cache(r->__pc)) {
+            if (r->__pc == ft->jit_last_pc && faddr == ft->jit_last_addr) ft->jit_rep++;
+            else { ft->jit_last_pc = r->__pc; ft->jit_last_addr = faddr; ft->jit_rep = 1; }
+            if (ft->jit_rep < 64 && ilx_dbt_wx_race_recover(r->__pc)) {
+                ft->fault_depth = depth;
+                ilx_runtime_leave();
+                return;
+            }
+        }
         ilx_jit_region jreg;
         int jidx = -1;
         if (jit_region_find(faddr, &jreg, &jidx)) {
@@ -5592,14 +5771,51 @@ static void ilx_fault(int sig, siginfo_t *si, void *vctx)
         sinfo.lx_sig = rsig;
     }
 
-    if (!was_in_runtime && sinfo.lx_sig &&
-        ilx_sig_deliver(&sinfo, uc, 1) == 0) {
-        ft->fault_depth = depth;
-        uint64_t back = ilx_thread_guest_tp(guest_rsp);
-        if (!back) back = ilx_guest_tp;
-        if (back) ilx_gs_base_set(back);
-        ilx_runtime_leave();
-        return;
+    if (!was_in_runtime && sinfo.lx_sig) {
+        int delivered = 0;
+        if (ilx_dbt_active() && ilx_dbt_in_code_cache(r->__pc) && r->__x[26]) {
+            /* Fault inside DBT-translated guest code: build a clean guest
+               ucontext (with virtualized x26..x28 and guest PC/addr), deliver
+               to the guest handler, and bounce through g_indirect_stub so the
+               hardware CPU NEVER executes a raw < 4 GB guest handler PC! */
+            uint64_t ctx_ptr = r->__x[26];
+            uint64_t gx[3];
+            ilx_dbt_ctx_read_gx(ctx_ptr, gx);
+            ucontext_t guc = *uc;
+            _STRUCT_MCONTEXT64 gmc = *uc->uc_mcontext;
+            guc.uc_mcontext = &gmc;
+            gmc.__ss.__x[26] = gx[0];
+            gmc.__ss.__x[27] = gx[1];
+            gmc.__ss.__x[28] = gx[2];
+            gmc.__ss.__pc    = ilx_dbt_host_pc_to_guest(r->__pc);
+            uint64_t lb = ilx_dbt_low_base();
+            uint64_t fa = (uint64_t)(uintptr_t)sinfo.addr;
+            if (lb && fa >= lb && fa < lb + 0x100000000ULL)
+                sinfo.addr = (void *)(uintptr_t)(fa - lb);
+            if (ilx_sig_deliver(&sinfo, &guc, 1) == 0) {
+                uint64_t new_gx[3] = { gmc.__ss.__x[26], gmc.__ss.__x[27], gmc.__ss.__x[28] };
+                ilx_dbt_ctx_write_gx(ctx_ptr, new_gx);
+                for (int i = 0; i < 26; i++) r->__x[i] = gmc.__ss.__x[i];
+                r->__fp    = gmc.__ss.__fp;
+                r->__lr    = gmc.__ss.__lr;
+                r->__sp    = gmc.__ss.__sp;
+                r->__cpsr  = gmc.__ss.__cpsr;
+                r->__x[26] = ctx_ptr;
+                r->__x[27] = gmc.__ss.__pc;              /* guest handler PC */
+                r->__pc    = ilx_dbt_indirect_stub();    /* RX host DBT stub */
+                delivered = 1;
+            }
+        } else if (!ilx_dbt_active() && ilx_sig_deliver(&sinfo, uc, 1) == 0) {
+            delivered = 1;
+        }
+        if (delivered) {
+            ft->fault_depth = depth;
+            uint64_t back = ilx_thread_guest_tp(guest_rsp);
+            if (!back) back = ilx_guest_tp;
+            if (back) ilx_gs_base_set(back);
+            ilx_runtime_leave();
+            return;
+        }
     }
 
     tp("["); tdec(g_my_pid); tp("] ");
@@ -5625,6 +5841,237 @@ static void ilx_fault(int sig, siginfo_t *si, void *vctx)
     ilx_gs_dump();
     ilx_raw1(ILX_CLASS_UNIX | ILX_SYS_exit, 128 + sig);
     for (;;) { }
+}
+
+/* ----------------------------------------------------- DBT syscall bridge */
+
+static inline void dbt_tr_ptr(uint64_t *p)
+{
+    if (*p >= 0x10000ULL && *p < 0x100000000ULL)
+        *p = ilx_dbt_va_to_host(*p);
+}
+
+/* Called directly on the host stack from dbt_arm64.c when a non-PIE guest
+   executes SVC #0. Translates any < 4 GB guest pointers in syscall arguments
+   into shadow-window host addresses, runs the normal dispatch(), and syncs
+   register state back to the DBT context. */
+long ilx_trap_dispatch_dbt(uint64_t nr, uint64_t *a_in, uint64_t guest_pc,
+                           uint64_t *regs_x, uint64_t *vregs, uint64_t *nzcv_io,
+                           uint64_t *sp_io, uint64_t *pc_io, uint64_t *tpidr_io,
+                           int *exited_out, int *exit_code_out)
+{
+    uint64_t a[6] = { a_in[0], a_in[1], a_in[2], a_in[3], a_in[4], a_in[5] };
+    struct iovec iov_local[64];
+    char *argv_local[256];
+    char *envp_local[512];
+
+    /* Translate pointer arguments that may reside in the low-4GB ET_EXEC image
+       (.rodata strings, .data/.bss globals, static structs). */
+    switch (nr) {
+    case LX_read: case LX_write: case LX_pread64: case LX_pwrite64:
+    case LX_getdents64:
+        dbt_tr_ptr(&a[1]);
+        break;
+    case LX_readv: case LX_writev: case LX_preadv: case LX_pwritev:
+    case LX_preadv2: case LX_pwritev2: {
+        dbt_tr_ptr(&a[1]);
+        int iovcnt = (int)a[2];
+        if (a[1] && iovcnt > 0 && iovcnt <= 64) {
+            const struct iovec *src = (const struct iovec *)(uintptr_t)a[1];
+            for (int i = 0; i < iovcnt; i++) {
+                iov_local[i].iov_base = (void *)(uintptr_t)ilx_dbt_va_to_host((uint64_t)(uintptr_t)src[i].iov_base);
+                iov_local[i].iov_len  = src[i].iov_len;
+            }
+            a[1] = (uint64_t)(uintptr_t)iov_local;
+        }
+        break;
+    }
+    case LX_openat: case LX_faccessat: case LX_faccessat2:
+    case LX_mkdirat: case LX_unlinkat: case LX_fchmodat: case LX_fchmodat2:
+    case LX_fchownat: case LX_mknodat:
+        dbt_tr_ptr(&a[1]);
+        break;
+    case LX_newfstatat: case LX_utimensat:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[2]);
+        break;
+    case LX_statx:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[4]);
+        break;
+    case LX_readlinkat:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[2]);
+        break;
+    case LX_renameat: case LX_renameat2: case LX_linkat:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[3]);
+        break;
+    case LX_symlinkat:
+        dbt_tr_ptr(&a[0]); dbt_tr_ptr(&a[2]);
+        break;
+    case LX_fstat: case LX_fstatfs: case LX_statfs:
+        dbt_tr_ptr(&a[0]); dbt_tr_ptr(&a[1]);
+        break;
+    case LX_getcwd: case LX_chdir: case LX_chroot: case LX_truncate:
+    case LX_uname: case LX_sysinfo: case LX_times:
+    case LX_set_tid_address: case LX_set_robust_list:
+    case LX_pipe2: case LX_getrandom: case LX_sched_getaffinity: case LX_sched_setaffinity:
+    case LX_getgroups: case LX_setgroups:
+        dbt_tr_ptr(&a[0]);
+        break;
+    case LX_getrusage: case LX_gettimeofday: case LX_clock_gettime: case LX_clock_getres:
+    case LX_nanosleep: case LX_sigaltstack:
+        dbt_tr_ptr(&a[0]); dbt_tr_ptr(&a[1]);
+        break;
+    case LX_clock_nanosleep:
+        dbt_tr_ptr(&a[2]); dbt_tr_ptr(&a[3]);
+        break;
+    case LX_prlimit64:
+        dbt_tr_ptr(&a[2]); dbt_tr_ptr(&a[3]);
+        break;
+    case LX_rt_sigaction: case LX_rt_sigprocmask:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[2]);
+        break;
+    case LX_futex:
+        dbt_tr_ptr(&a[0]); dbt_tr_ptr(&a[3]); dbt_tr_ptr(&a[4]);
+        break;
+    case LX_ppoll:
+        dbt_tr_ptr(&a[0]); dbt_tr_ptr(&a[2]); dbt_tr_ptr(&a[3]);
+        break;
+    case LX_pselect6:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[2]); dbt_tr_ptr(&a[3]); dbt_tr_ptr(&a[4]); dbt_tr_ptr(&a[5]);
+        break;
+    case LX_epoll_ctl:
+        dbt_tr_ptr(&a[3]);
+        break;
+    case LX_epoll_pwait: case LX_epoll_pwait2:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[4]);
+        break;
+    case LX_ioctl: case LX_fcntl:
+        dbt_tr_ptr(&a[2]);
+        break;
+    case LX_socketpair:
+        dbt_tr_ptr(&a[3]);
+        break;
+    case LX_bind: case LX_connect:
+        dbt_tr_ptr(&a[1]);
+        break;
+    case LX_accept: case LX_accept4: case LX_getsockname: case LX_getpeername:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[2]);
+        break;
+    case LX_sendto: case LX_recvfrom:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[4]); dbt_tr_ptr(&a[5]);
+        break;
+    case LX_setsockopt: case LX_getsockopt:
+        dbt_tr_ptr(&a[3]); dbt_tr_ptr(&a[4]);
+        break;
+    case LX_sendmsg: case LX_recvmsg:
+        dbt_tr_ptr(&a[1]);
+        break;
+    case LX_wait4:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[3]);
+        break;
+    case LX_waitid:
+        dbt_tr_ptr(&a[2]); dbt_tr_ptr(&a[4]);
+        break;
+    case LX_prctl:
+        dbt_tr_ptr(&a[1]); dbt_tr_ptr(&a[2]);
+        break;
+    case LX_clone:
+        dbt_tr_ptr(&a[2]); dbt_tr_ptr(&a[4]);
+        break;
+    case LX_execve: {
+        dbt_tr_ptr(&a[0]);
+        if (a[1]) {
+            uint64_t *gargv = (uint64_t *)(uintptr_t)ilx_dbt_va_to_host(a[1]);
+            int n = 0;
+            while (n < 255 && gargv[n]) {
+                argv_local[n] = (char *)(uintptr_t)ilx_dbt_va_to_host(gargv[n]);
+                n++;
+            }
+            argv_local[n] = NULL;
+            a[1] = (uint64_t)(uintptr_t)argv_local;
+        }
+        if (a[2]) {
+            uint64_t *genvp = (uint64_t *)(uintptr_t)ilx_dbt_va_to_host(a[2]);
+            int n = 0;
+            while (n < 511 && genvp[n]) {
+                envp_local[n] = (char *)(uintptr_t)ilx_dbt_va_to_host(genvp[n]);
+                n++;
+            }
+            envp_local[n] = NULL;
+            a[2] = (uint64_t)(uintptr_t)envp_local;
+        }
+        break;
+    }
+    case LX_madvise:
+        dbt_tr_ptr(&a[0]);
+        break;
+    default:
+        break;
+    }
+
+    /* Build a synthetic ucontext_t so clone/fork/sigreturn inside dispatch()
+       can inspect or rewrite guest registers cleanly. */
+    ucontext_t synth_uc;
+    _STRUCT_MCONTEXT64 synth_mc;
+    memset(&synth_uc, 0, sizeof synth_uc);
+    memset(&synth_mc, 0, sizeof synth_mc);
+    synth_uc.uc_mcontext = &synth_mc;
+    for (int i = 0; i < 29; i++) synth_mc.__ss.__x[i] = regs_x[i];
+    synth_mc.__ss.__fp = regs_x[29];
+    synth_mc.__ss.__lr = regs_x[30];
+    synth_mc.__ss.__sp = *sp_io;
+    synth_mc.__ss.__pc = guest_pc;
+    if (nzcv_io) synth_mc.__ss.__cpsr = (uint32_t)*nzcv_io;
+    if (vregs) memcpy(synth_mc.__ns.__v, vregs, 512);
+
+    /* Keep thread table guest_tp in sync for clone/fork. */
+    if (*tpidr_io) ilx_guest_tp = *tpidr_io;
+
+    int ctx_rewritten = 0;
+    g_exiting = 0;
+    long ret = dispatch(nr, a, guest_pc, &synth_uc, &ctx_rewritten);
+
+    if (g_exiting) {
+        *exited_out    = 1;
+        *exit_code_out = g_exit_status;
+        return ret;
+    }
+    if (ret == ILX_EXIT_THREAD) {
+        ilx_thread_exit_stub((int)a[0]);
+        for (;;) { }
+    }
+    if (ret == ILX_FORK_CHILD) {
+        ret = 0;
+    } else if (ret == ILX_RESTACK_CHILD) {
+        *sp_io = g_child_stack;
+        *pc_io = g_child_resume;
+        ret = 0;
+    } else {
+        if (ret < 0 && ret > -4096) {
+            int lx = ilx_errno_dw_to_lx((int)-ret);
+            if (lx != (int)-ret) ret = -(long)lx;
+        }
+        if (!ctx_rewritten) {
+            /* Deliver any queued async Linux signals at this clean syscall boundary
+               so the handler runs 100% through the DBT! */
+            synth_mc.__ss.__x[0] = (uint64_t)ret;
+            synth_mc.__ss.__sp   = *sp_io;
+            synth_mc.__ss.__pc   = *pc_io;
+            ilx_posix_timer_reap();
+            if (ilx_sig_deliver_ready(&synth_uc))
+                ctx_rewritten = 1;
+        }
+    }
+    if (ctx_rewritten) {
+        for (int i = 0; i < 29; i++) regs_x[i] = synth_mc.__ss.__x[i];
+        regs_x[29] = synth_mc.__ss.__fp;
+        regs_x[30] = synth_mc.__ss.__lr;
+        *sp_io     = synth_mc.__ss.__sp;
+        *pc_io     = synth_mc.__ss.__pc;
+        if (nzcv_io) *nzcv_io = (uint64_t)synth_mc.__ss.__cpsr;
+        if (vregs) memcpy(vregs, synth_mc.__ns.__v, 512);
+        ret        = (long)synth_mc.__ss.__x[0];
+    }
+    return ret;
 }
 #else /* __x86_64__ */
 static void ilx_trap(int sig, siginfo_t *si, void *vctx)
@@ -5969,7 +6416,8 @@ static void ilx_trap(int sig, siginfo_t *si, void *vctx)
        consult ilx_sig_pending_ready() so they never sleep through it. */
     if (!g_exiting) {
         ilx_posix_timer_reap();
-        ilx_sig_deliver_ready(uc);
+        if (!ilx_dbt_active())
+            ilx_sig_deliver_ready(uc);
         ilx_sig_apply_tty_ucontext_mask(uc);
     }
 

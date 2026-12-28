@@ -47,6 +47,11 @@ kern_return_t mach_vm_protect(vm_map_t target_task, mach_vm_address_t address,
                               vm_prot_t new_prot);
 kern_return_t mach_vm_behavior_set(vm_map_t target_task, mach_vm_address_t address,
                                    mach_vm_size_t size, vm_behavior_t new_behavior);
+kern_return_t mach_vm_remap(vm_map_t target_task, mach_vm_address_t *target_address,
+                            mach_vm_size_t size, mach_vm_offset_t mask, int flags,
+                            vm_map_t src_task, mach_vm_address_t src_address,
+                            boolean_t copy, vm_prot_t *cur_protection,
+                            vm_prot_t *max_protection, vm_inherit_t inheritance);
 
 int proc_pidinfo(int pid, int flavor, uint64_t arg, void *buffer, int buffersize);
 
@@ -192,8 +197,11 @@ static inline void *ilx_ios_map_fixed_ex(uint64_t addr, size_t len, int prot, in
     }
     kern_return_t kr = mach_vm_allocate(mach_task_self(), &a, s, VM_FLAGS_FIXED);
     if (kr != KERN_SUCCESS) {
+        if (getenv("ILX_MMAPDBG"))
+            dprintf(2, "[mf] fixed %llx+%llx ov=%d -> kr=%d\n",
+                    (unsigned long long)addr, (unsigned long long)len, allow_overwrite, (int)kr);
         if (!allow_overwrite) {
-            errno = EEXIST;
+            errno = (kr == KERN_NO_SPACE) ? EEXIST : ENOMEM;
             return MAP_FAILED;
         }
         /* MAP_FIXED replaces what is there: VM_FLAGS_OVERWRITE does exactly

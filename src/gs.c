@@ -15,6 +15,7 @@
  * Darwin libc it swaps back to this thread's Darwin TCB first.
  */
 #include "ilx.h"
+#include "dbt_arm64.h"
 
 #include <mach/mach.h>
 #include <mach/thread_act.h>
@@ -95,6 +96,13 @@ void ilx_gs_dump(void)
 
 void ilx_gs_base_set(uint64_t base)
 {
+#ifdef __aarch64__
+    /* In non-PIE DBT mode, guest TPIDR_EL0 is virtualized inside dbt_ctx->tpidr
+       and translated code calls Darwin libsystem_pthread / libc directly via
+       ilx_dbt_lookup_c / ilx_dbt_syscall_c. Hardware tpidrro_el0 MUST remain
+       Darwin's real host TCB at all times! */
+    if (ilx_dbt_active()) return;
+#endif
     /*
      * A base of 0 is never right, and applying it is fatal: the guest's next
      * stack-canary read lands on address 0x28 and the process dies a long way
